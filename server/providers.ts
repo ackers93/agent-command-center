@@ -59,9 +59,22 @@ function claudeStatus(output: string) {
   return { installed: true, auth: 'unknown' as const };
 }
 
-export function invocation(run: Run, prompt: string) {
+function signedInEnv() {
   const env = { ...providerEnv };
   for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY']) delete env[key];
+  return env;
+}
+
+export function nativeResume(agent: 'claude' | 'codex', sessionId: string) {
+  const args = agent === 'claude'
+    ? ['--print', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'default', '--resume', sessionId]
+    : ['exec', '--json', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"',
+      'resume', '--skip-git-repo-check', sessionId, '--', '-'];
+  return { args, env: signedInEnv() };
+}
+
+export function invocation(run: Run, prompt: string) {
+  const env = signedInEnv();
   const missing = run.mcps.find(server => server.tokenEnv && !env[server.tokenEnv]);
   if (missing) throw new Error('Set ' + missing.tokenEnv + ' in the runner environment before using ' + missing.name + '.');
   if (run.agent === 'claude') {

@@ -3,7 +3,7 @@ import fastifyStatic from '@fastify/static';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import { tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -11,11 +11,12 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, type Diff, type Log, type Mcp, type Project, type Run, type State } from '../src/types.ts';
-import { blocked, execute, findCli, interpret, invocation, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
+import { agents, canBulkArchive, type Diff, type Log, type Mcp, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
+import { blocked, execute, findCli, interpret, invocation, nativeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
+import { readNativeConversation } from './native-conversation.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -35,7 +36,8 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS log_run ON logs(run, id);
 `);
 
-const listProjects = () => db.prepare('SELECT * FROM projects ORDER BY name').all() as Project[];
+type SavedProject = Omit<Project, 'historyOnly'>;
+const listProjects = () => db.prepare('SELECT * FROM projects ORDER BY name').all() as SavedProject[];
 const listMcps = () => db.prepare('SELECT * FROM mcps ORDER BY name').all() as Mcp[];
 const listRuns = () => (db.prepare('SELECT value FROM runs').all() as { value: string }[])
   .map(row => JSON.parse(row.value) as Run).sort((a, b) => b.updated - a.updated);
@@ -47,6 +49,7 @@ let changeTimer: ReturnType<typeof setTimeout> | undefined;
 type ActiveTurn = { child: ChildProcess; interruption: 'stop' | 'redirect' | null; cancel?: (sessionId: string) => void };
 const processes = new Map<string, ActiveTurn>();
 const preparing = new Set<string>();
+const nativeTurns = new Map<string, NativeTurn>();
 let providers = {} as State['providers'];
 
 function changed() {
@@ -315,7 +318,8 @@ app.get('/api/state', () => {
   const runs = listRuns();
   syncNativeTitles(runs);
   void syncNativeCatalog();
-  return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), mcps: listMcps(), runs, providers, nativeSessionsLoading: !catalogLoaded };
+  return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), mcps: listMcps(), runs, providers,
+    nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns) };
 });
 app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });
 app.get('/api/events', (req, reply) => {
@@ -386,7 +390,7 @@ function registerProject(path: string, name?: string) {
   const project = { id: randomUUID(), name: name || basename(path), path };
   db.prepare('INSERT INTO projects (id, path, name) VALUES (?, ?, ?) ON CONFLICT(path) DO NOTHING')
     .run(project.id, project.path, project.name);
-  return db.prepare('SELECT * FROM projects WHERE path=?').get(path) as Project;
+  return db.prepare('SELECT * FROM projects WHERE path=?').get(path) as SavedProject;
 }
 
 app.post('/api/projects', async (req, reply) => {
@@ -469,13 +473,112 @@ app.get('/api/runs/:id/diff', async req => {
     throw new AppError(409, 'Git could not read this workspace. Check that its worktree still exists.');
   }
 });
-app.patch('/api/native-sessions/:id', async req => {
-  const id = z.string().min(1).max(200).parse((req.params as { id: string }).id);
-  const { title: name } = z.object({ title: z.string().trim().min(1).max(100) }).parse(req.body);
-  const title = name.replace(/\s+/g, ' ');
+function getNativeSession(id: string) {
   const { nativeSessions } = mergeNativeCatalog(nativeCatalog, listProjects(), listRuns());
   const session = nativeSessions.find(candidate => candidate.id === id);
   if (!session) throw new AppError(404, 'Native session not found.');
+  return session;
+}
+
+const nativeId = z.object({ id: z.string().min(1).max(200) });
+app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
+  const { id } = nativeId.parse(req.params);
+  const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  const session = getNativeSession(id);
+  if (session.archivedAt) throw new AppError(409, 'Restore this chat in its original agent before continuing.');
+  if (!idSchema.safeParse(session.sessionId).success) throw new AppError(409, 'This chat has no supported native session ID.');
+  if (processes.has(id) || preparing.has(id)) throw new AppError(409, 'Wait for the current reply before sending another follow-up.');
+  if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
+  preparing.add(id);
+  try {
+    if (!(await stat(session.cwd).catch(() => undefined))?.isDirectory()) {
+      throw new AppError(409, 'The original working folder is unavailable.');
+    }
+    const executable = await findCli(session.agent);
+    if (!executable) throw new AppError(503, 'Install the original agent’s CLI before continuing this chat.');
+    const { args, env } = nativeResume(session.agent, session.sessionId);
+    const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const active: ActiveTurn = { child, interruption: null };
+    processes.set(id, active);
+    const turn: NativeTurn = { id: randomUUID(), status: 'running' };
+    nativeTurns.set(id, turn);
+    changed();
+
+    let resumed = false;
+    let failed = false;
+    let permissionDenied = false;
+    let signInRequired = false;
+    function inspect(text: string | undefined) {
+      permissionDenied ||= blocked(text);
+      signInRequired ||= /not logged in|not authenticated|please (?:log|sign) in|invalid api key|authentication required/i.test(text ?? '');
+    }
+    createInterface({ input: child.stdout }).on('line', line => {
+      for (const event of interpret(session.agent, line)) {
+        if (event.sessionId && event.sessionId !== session.sessionId) {
+          failed = true;
+          terminate(child, 'SIGTERM');
+        }
+        resumed ||= event.sessionId === session.sessionId;
+        failed ||= !!event.failed;
+        permissionDenied ||= !!event.attention;
+        if (event.kind === 'system') inspect(event.text);
+      }
+    });
+    createInterface({ input: child.stderr }).on('line', inspect);
+    child.on('error', () => { failed = true; });
+    child.stdin.on('error', () => { failed = true; });
+    child.once('close', (code, signal) => {
+      processes.delete(id);
+      turn.status = active.interruption ? 'stopped' : failed || permissionDenied || code !== 0 || signal || !resumed ? 'failed' : 'completed';
+      if (turn.status === 'failed') {
+        turn.error = signInRequired ? 'Sign in to the original agent and try again.'
+          : permissionDenied ? 'The agent needs a tool permission. Open the chat in its original agent to continue.'
+            : 'The agent could not finish this follow-up. Check the saved chat before retrying.';
+      }
+      changed();
+      void syncNativeCatalog(true);
+    });
+    child.stdin.end(prompt);
+    return reply.code(202).send(turn);
+  } finally {
+    preparing.delete(id);
+  }
+});
+
+app.post('/api/native-sessions/:id/stop', async req => {
+  const { id } = nativeId.parse(req.params);
+  const active = nativeTurns.get(id)?.status === 'running' && processes.get(id);
+  if (!active) throw new AppError(409, 'This follow-up is no longer active.');
+  active.interruption = 'stop';
+  terminate(active.child, 'SIGTERM');
+  setTimeout(() => {
+    if (processes.get(id) === active) terminate(active.child, 'SIGKILL');
+  }, 5000).unref();
+  return { ok: true };
+});
+
+app.get('/api/native-sessions/:id/messages', async (req, reply) => {
+  const { id } = nativeId.parse(req.params);
+  const { before } = z.object({ before: z.string().min(1).max(4096).optional() }).parse(req.query);
+  if (!catalogLoaded) await syncNativeCatalog();
+  const session = getNativeSession(id);
+  const offset = session.agent === 'claude' ? before : before?.startsWith('legacy:') ? before.slice(7) : undefined;
+  if (offset !== undefined && !/^[1-9]\d{0,8}$/.test(offset)) {
+    throw new AppError(400, 'Invalid message page.');
+  }
+  reply.header('Cache-Control', 'no-store');
+  try {
+    return await readNativeConversation(session, before);
+  } catch {
+    throw new AppError(502, 'Could not read this conversation from the local agent.');
+  }
+});
+
+app.patch('/api/native-sessions/:id', async req => {
+  const { id } = nativeId.parse(req.params);
+  const { title: name } = z.object({ title: z.string().trim().min(1).max(100) }).parse(req.body);
+  const title = name.replace(/\s+/g, ' ');
+  const session = getNativeSession(id);
   if (renaming.has(id)) throw new AppError(409, 'A rename is already in progress for this session.');
   renaming.add(id);
   try {

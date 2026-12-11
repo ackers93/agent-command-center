@@ -7,7 +7,7 @@ import {
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeSession, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -79,14 +79,17 @@ function RunRows({ runs, open, data, inbox = false, compact = false }: {
   </button>)}</div>;
 }
 
-function ProjectSessions({ projects, sessions, selected, open, refresh, loading }: {
+function ProjectSessions({ projects, sessions, selected, open, refresh, loading, searchable }: {
   projects: Project[]; sessions: ProjectSession[]; selected?: ProjectSession;
   open: (session: ProjectSession) => void; refresh: () => Promise<void>; loading?: boolean;
+  searchable?: boolean;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [archiving, setArchiving] = useState<string>();
   const [renameRun, setRenameRun] = useState<ProjectSession>();
   const [error, setError] = useState('');
+  const [search, setSearch] = useState('');
+  const query = search.trim().toLowerCase();
   const selectedProject = selected?.projectId;
   useEffect(() => {
     if (selectedProject) setExpanded(previous => ({ ...previous, [selectedProject]: true }));
@@ -132,24 +135,32 @@ function ProjectSessions({ projects, sessions, selected, open, refresh, loading 
   }
 
   return <div className="project-sessions">
+    {searchable && <input className="session-search" type="search" aria-label="Find a chat" placeholder="Find a chat or project"
+      value={search} onChange={event => setSearch(event.target.value)} />}
     {error && <p className="error" role="alert">{error}</p>}
+    {loading && <p className="muted project-empty" role="status">Looking for local chats…</p>}
+    {query && !projects.some(project => [project.name, project.path, ...(byProject.get(project.id) ?? []).map(run => run.title)]
+      .some(value => value.toLowerCase().includes(query))) && <p className="muted project-empty">No matching chats or projects.</p>}
     {projects.map((project, index) => {
-      const sessions = (byProject.get(project.id) ?? []).sort((a, b) => b.updated - a.updated);
+      const matchesProject = !query || [project.name, project.path].some(value => value.toLowerCase().includes(query));
+      const sessions = (byProject.get(project.id) ?? []).filter(run => matchesProject || run.title.toLowerCase().includes(query))
+        .sort((a, b) => b.updated - a.updated);
+      if (!matchesProject && !sessions.length) return null;
       const active = sessions.filter(run => !run.archivedAt);
       const archived = sessions.filter(run => run.archivedAt);
-      const isOpen = expanded[project.id] ?? (index === 0 && !selectedProject);
+      const isOpen = query ? true : expanded[project.id] ?? (index === 0 && !selectedProject);
       const bulk = active.filter(session => !isNativeSession(session) && canBulkArchive(session)).length;
       return <div className="project-group" key={project.id}>
         <button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
           title={project.path} onClick={() => setExpanded(previous => ({ ...previous, [project.id]: !isOpen }))}>
-          <ChevronRight size={15} /><FolderGit2 size={16} /><strong>{project.name}</strong>
+          <ChevronRight size={15} />{project.historyOnly ? <FolderOpen size={16} /> : <FolderGit2 size={16} />}<strong>{project.name}</strong>
           <span className="nav-count" title={`${active.length} sessions`}>{active.length}</span>
         </button>
         {isOpen && <div className="project-children" id={'sessions-' + project.id}>
           {active.length ? active.map(sessionRow) : <p className="muted project-empty">No open sessions</p>}
           {bulk > 0 && <button className="text-button archive-finished" type="button" disabled={archiving === project.id}
             onClick={() => void archiveFinished(project)}><Archive size={14} /> Archive finished ({bulk})</button>}
-          {archived.length > 0 && <details className="project-archive">
+          {archived.length > 0 && <details className="project-archive" open={query ? true : undefined}>
             <summary>Archived ({archived.length})</summary>
             {archived.map(sessionRow)}
           </details>}
@@ -302,7 +313,7 @@ function RunRepositoryField({ projects }: { projects: Project[] }) {
   }, []);
 
   const discovered = repositories ?? [];
-  const saved = projects.filter(project => !discovered.some(repo => repo.path === project.path));
+  const saved = projects.filter(project => !project.historyOnly && !discovered.some(repo => repo.path === project.path));
   if (manualPath) return <div className="run-repository">
     <RepositoryPathField />
     <button type="button" className="text-button repository-mode" onClick={() => setManualPath(false)}>Back to repository list</button>
@@ -376,26 +387,129 @@ function RenameSessionDialog({ run, close, refresh }: { run: ProjectSession; clo
   </Modal>;
 }
 
-function NativeSessionDetail({ session, project }: { session: NativeSession; project?: Project }) {
+function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: {
+  session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; refresh: () => Promise<void>;
+}) {
   const [copied, setCopied] = useState(false);
+  const [copyError, setCopyError] = useState('');
+  const [conversation, setConversation] = useState<NativeConversation>();
   const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  const [draft, setDraft] = useState('');
+  const [sending, setSending] = useState(false);
+  const [stopping, setStopping] = useState(false);
+  const [followupError, setFollowupError] = useState('');
+  const [accepted, setAccepted] = useState<{ turn: NativeTurn; previousId?: string }>();
+  const request = useRef<AbortController>(undefined);
+  const timeline = useRef<HTMLDivElement>(null);
+  const scrollToLatest = useRef(false);
   const label = session.agent === 'claude' ? 'Claude Code' : 'Codex';
   const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
   const resume = session.agent === 'claude' ? 'claude --resume ' : 'codex resume ';
+  const nativePath = '/native-sessions/' + encodeURIComponent(session.id);
+  const path = nativePath + '/messages';
+  const turn = accepted && activeTurn?.id === accepted.previousId ? accepted.turn : activeTurn;
+  const running = turn?.status === 'running';
+  const finishedTurn = turn && !running ? turn.id : undefined;
+
+  async function read(before?: string) {
+    request.current?.abort();
+    const controller = new AbortController();
+    request.current = controller;
+    setLoading(true);
+    setError('');
+    try {
+      const page = await api<NativeConversation>(path + (before ? '?before=' + encodeURIComponent(before) : ''), undefined, undefined, controller.signal);
+      if (!controller.signal.aborted) {
+        scrollToLatest.current = !before;
+        setConversation(current => ({
+          older: page.older,
+          messages: before ? [...page.messages, ...current?.messages ?? []] : page.messages,
+        }));
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setError((error as Error).message);
+    } finally {
+      if (!controller.signal.aborted) setLoading(false);
+    }
+  }
+  useEffect(() => {
+    void read();
+    return () => request.current?.abort();
+  }, [path, revision, finishedTurn]);
+  useEffect(() => {
+    if (timeline.current && scrollToLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+    scrollToLatest.current = false;
+  }, [conversation]);
+  useEffect(() => { if (!running) setStopping(false); }, [running]);
+
+  async function send(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (running || sending || !draft.trim()) return;
+    setSending(true);
+    setFollowupError('');
+    try {
+      const turn = await api<NativeTurn>(nativePath + '/follow-up', { prompt: draft });
+      setAccepted({ turn, previousId: activeTurn?.id });
+      setDraft('');
+      await refresh();
+    } catch (error) { setFollowupError((error as Error).message); }
+    finally { setSending(false); }
+  }
+
+  async function stop() {
+    setStopping(true);
+    setFollowupError('');
+    try { await api(nativePath + '/stop', {}); await refresh(); }
+    catch (error) { setFollowupError((error as Error).message); setStopping(false); }
+  }
+
   async function copy() {
     try {
       await navigator.clipboard.writeText('cd ' + quote(session.cwd) + ' && ' + resume + quote(session.sessionId));
       setCopied(true);
-    } catch { setError('Could not copy the resume command.'); }
+    } catch { setCopyError('Could not copy the resume command.'); }
   }
   return <div className="native-session-detail">
-    <h3>{session.title}</h3>
-    <p className="muted">Started in {label} · {session.updated ? new Date(session.updated).toLocaleString() : 'No date'}</p>
-    <dl><dt>Repository</dt><dd>{project?.path ?? session.cwd}</dd>
-      {project?.path !== session.cwd && <><dt>Session folder</dt><dd>{session.cwd}</dd></>}
-    </dl>
-    <button className="secondary" onClick={() => void copy()}><Copy size={16} /> {copied ? 'Copied' : 'Copy resume command'}</button>
-    {error && <p className="error" role="alert">{error}</p>}
+    <div className="conversation-header">
+      <h3 title={session.title}>{session.title}</h3>
+      <div className="conversation-actions">
+        {expand && <button type="button" className="text-button" onClick={expand}>Open in Projects <ArrowRight size={14} /></button>}
+        <button type="button" className="icon-button" title="Refresh conversation" aria-label="Refresh conversation"
+          disabled={loading} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button>
+      </div>
+    </div>
+    <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}>
+      {conversation?.older && <button type="button" className="text-button" disabled={loading}
+        onClick={() => void read(conversation.older)}>Load older messages</button>}
+      {loading && <p className="muted" role="status">Loading messages…</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      {!loading && !error && !conversation?.messages.length && <p className="muted">No saved messages on this page.</p>}
+      {conversation?.messages.map(({ role, text }, index, messages) => <article className={`event ${role === 'user' ? 'user' : 'agent'}`}
+        key={messages.length - index}><strong className="event-label">{role === 'user' ? 'You' : label}</strong><p>{text}</p></article>)}
+    </div>
+    {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
+      <div className="composer-controls">
+        <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={2}
+          maxLength={16_000} value={draft} onChange={event => setDraft(event.target.value)} />
+        {running ? <button type="button" className="secondary stop-button" disabled={stopping} onClick={() => void stop()}>
+          <Square size={15} /> {stopping ? 'Stopping…' : 'Stop'}</button>
+          : <button className="primary" disabled={sending || !draft.trim()}><Send size={15} /> Send</button>}
+      </div>
+      {(sending || running || turn?.status === 'stopped') && <p className="muted" role="status">
+        {stopping ? 'Stopping the follow-up…' : running ? `${label} is working…` : sending ? 'Sending…' : 'Follow-up stopped.'}</p>}
+      {(followupError || (!sending && turn?.error)) && <p className="error" role="alert">{followupError || turn?.error}</p>}
+    </form>}
+    <details className="conversation-details">
+      <summary>Session details</summary>
+      <p className="muted">Started in {label} · {session.updated ? new Date(session.updated).toLocaleString() : 'No date'}</p>
+      <dl><dt>Project folder</dt><dd>{project?.path ?? session.cwd}</dd>
+        {project && project.path !== session.cwd && <><dt>Session folder</dt><dd>{session.cwd}</dd></>}
+      </dl>
+      <button className="secondary" onClick={() => void copy()}><Copy size={16} /> {copied ? 'Copied' : 'Copy resume command'}</button>
+      {copyError && <p className="error" role="alert">{copyError}</p>}
+    </details>
   </div>;
 }
 
@@ -569,6 +683,13 @@ function App() {
     }
   }
   function openRun(run: ProjectSession, tab: ActivityTab = 'activity') {
+    if (isNativeSession(run) && page === 'projects') {
+      setSelection({ agent: run.agent, runId: run.id, tab });
+      if (window.matchMedia('(max-width: 790px)').matches) {
+        requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'start' }));
+      }
+      return;
+    }
     showActivity({ agent: run.agent, runId: run.id, tab });
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
@@ -639,7 +760,8 @@ function App() {
                 </div>
                 {selected && selection ? <RunDetail key={selected.id} run={selected} revision={revision} tab={selection.tab} refresh={refresh}
                   setTab={tab => setSelection({ ...selection, tab })} /> : selectedNative
-                    ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} project={data.projects.find(project => project.id === selectedNative.projectId)} />
+                    ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} refresh={refresh}
+                      project={data.projects.find(project => project.id === selectedNative.projectId)} expand={() => go('projects')} />
                     : <div className="empty activity-empty">
                     <span className="empty-icon"><Activity size={22} /></span>
                     <strong>Select a session</strong><p>Expand a project to see its agent sessions.</p>
@@ -661,12 +783,20 @@ function App() {
             <section className="panel">{page === 'inbox' ? <RunRows runs={attention} open={openRun} data={data} inbox />
               : <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />}</section>
           </> : data && page === 'projects' ? <>
-            <div className="page-heading"><div><h1>Projects</h1><p>Local Git repositories available to your agents.</p></div>
+            <div className="page-heading"><div><h1>Projects</h1><p>Browse agent chats by repository or working folder.</p></div>
               <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>
-            <section className="panel">
-              {data.projects.length ? data.projects.map(project => <div className="resource-row" key={project.id}><FolderGit2 size={22} /><div><strong>{project.name}</strong><small>{project.path}</small></div></div>)
-                : <div className="empty"><span className="empty-icon"><FolderGit2 size={23} /></span><strong>No projects yet</strong><p>Add a Git repository to start a run.</p></div>}
-            </section>
+            <div className="project-review-grid">
+              <section className="panel project-panel" aria-label="Project chats">
+                <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative}
+                  open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} searchable />
+              </section>
+              <section className="panel activity-panel" ref={activityBox} aria-label="Chat history">
+                {selectedNative ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} refresh={refresh}
+                  project={data.projects.find(project => project.id === selectedNative.projectId)} />
+                  : <div className="empty activity-empty"><span className="empty-icon"><Activity size={22} /></span>
+                    <strong>Select a chat</strong><p>Expand a project to review its sessions.</p></div>}
+              </section>
+            </div>
           </> : data && page === 'connections' ? <>
             <div className="page-heading"><div><h1>MCP connections</h1><p>Add remote MCP servers once and choose which ones each run can use.</p></div>
               <button className="secondary" onClick={() => showDialog('mcp')}><Plus size={17} /> Add connection</button></div>

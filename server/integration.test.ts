@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
-import type { Agent, Diff, FolderSuggestion, Log, Run, State } from '../src/types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeTurn, Run, State } from '../src/types.ts';
 import { execute } from './providers.ts';
 import { discoverRepositories } from './project-folders.ts';
 
@@ -21,12 +21,16 @@ if (args[0] === 'auth' || args[0] === 'login') {
   process.exit();
 }
 const sid = '6f302892-8cbe-4c7a-9d26-ae26a2984cf7';
+const externalClaudeId = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
+const externalCodexId = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
+const joinPath = require('node:path').join;
+const codexFollowup = process.env.CODEX_HOME && joinPath(process.env.CODEX_HOME, 'fixture-followup.json');
 if (name === 'codex' && args[0] === 'app-server') {
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const request = JSON.parse(line);
     if (request.method === 'initialize') return print({ id: request.id, result: {} });
     if (request.method === 'initialized') return;
-    const external = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
+    const external = externalCodexId;
     if (request.method === 'thread/list') {
       const params = request.params;
       const entries = params.archived ? [] : params.cursor
@@ -35,6 +39,19 @@ if (name === 'codex' && args[0] === 'app-server') {
       return print({ id: request.id, result: {
         data: entries.map(entry => ({ ...entry, updatedAt: 1767225600 })),
         nextCursor: !params.archived && !params.cursor ? 'next-page' : null,
+      } });
+    }
+    if (request.method === 'thread/turns/list' && request.params.threadId === external) {
+      const older = request.params.cursor === 'older-turns';
+      const newItems = !older && fs.existsSync(codexFollowup) ? JSON.parse(fs.readFileSync(codexFollowup, 'utf8')) : [];
+      return print({ id: request.id, result: {
+        data: [{ items: [
+          { type: 'userMessage', content: [{ type: 'text', text: older ? 'Older question' : 'Native Codex question' }] },
+          { type: 'commandExecution', command: 'private command metadata' },
+          { type: 'agentMessage', text: older ? 'Older answer' : 'Native Codex answer' },
+          ...newItems,
+        ] }],
+        nextCursor: older ? null : 'older-turns',
       } });
     }
     if (request.method !== 'thread/name/set' || ![sid, external].includes(request.params.threadId)) {
@@ -63,6 +80,38 @@ if (name === 'codex' && args[0] === 'app-server') {
     print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
     respond({ stopReason: 'end_turn' });
   });
+} else if (args.includes(externalClaudeId) || args.includes(externalCodexId)) {
+  const sessionId = name === 'claude' ? externalClaudeId : externalCodexId;
+  const resume = name === 'claude' ? '--resume' : 'resume';
+  if (args[args.indexOf(resume) + (name === 'claude' ? 1 : 2)] !== sessionId) throw new Error('Incorrect native resume ID');
+  if (process.cwd() !== fs.realpathSync(process.env.VILLAGE_NATIVE_CHECKOUT)) throw new Error('Wrong native workspace');
+  if (name === 'claude') print({ type: 'system', subtype: 'init', session_id: sessionId });
+  else print({ type: 'thread.started', thread_id: sessionId });
+  let prompt = '';
+  process.stdin.setEncoding('utf8').on('data', chunk => { prompt += chunk; });
+  process.stdin.on('end', () => {
+    if (prompt === 'wait for stop') return void setInterval(() => {}, 500);
+    const text = 'Reply in the original ' + name + ' chat';
+    if (name === 'codex') {
+      fs.writeFileSync(codexFollowup, JSON.stringify([
+        { type: 'userMessage', content: [{ type: 'text', text: prompt }] },
+        { type: 'agentMessage', text },
+      ]));
+      print({ type: 'turn.completed' });
+      return;
+    }
+    const transcript = joinPath(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fixture', sessionId + '.jsonl');
+    const userId = require('node:crypto').randomUUID();
+    function entry(type, uuid, parentUuid, content) {
+      return { type, uuid, parentUuid, sessionId, cwd: process.cwd(), timestamp: new Date().toISOString(),
+        message: { role: type, content } };
+    }
+    fs.appendFileSync(transcript, [
+      entry('user', userId, 'a94f7f16-cc91-4692-a651-13abec6611e3', prompt),
+      entry('assistant', require('node:crypto').randomUUID(), userId, [{ type: 'text', text }]),
+    ].map(row => JSON.stringify(row)).join('\\n') + '\\n');
+    print({ type: 'result', subtype: 'success', is_error: false });
+  });
 } else {
 const prompt = args.at(-1).split('\\n\\nIf you')[0];
 const config = args.join(' ');
@@ -83,7 +132,7 @@ else setTimeout(send, 220);
 }
 `;
 
-test('launches all agents with a selected MCP, resumes turns, and reviews isolated changes', { timeout: 20_000 }, async () => {
+test('reviews and resumes native chats and manages isolated runs for all agents', { timeout: 25_000 }, async () => {
   const directory = await mkdtemp(join(tmpdir(), 'agent-village-test-'));
   let server: ChildProcess | undefined;
   try {
@@ -110,11 +159,21 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     await execute('git', ['-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Initial']);
     await execute('git', ['-C', project, 'worktree', 'add', '--detach', nativeCheckout, 'HEAD']);
     const externalClaude = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
+    const questionId = 'a94f7f16-cc91-4692-a651-13abec6611e2';
     await writeFile(join(claudeSessions, externalClaude + '.jsonl'), [
-      { type: 'user', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e2', sessionId: externalClaude,
+      { type: 'user', uuid: questionId, sessionId: externalClaude,
         timestamp: '2026-01-01T00:00:00.000Z', cwd: nativeCheckout, message: { role: 'user', content: 'Native Claude session' } },
+      { type: 'assistant', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e3', sessionId: externalClaude, parentUuid: questionId,
+        timestamp: '2026-01-01T00:00:01.000Z', cwd: nativeCheckout, message: { role: 'assistant', content: [
+          { type: 'tool_use', id: 'test', name: 'local tool' }, { type: 'text', text: 'Native Claude answer' },
+        ] } },
       { type: 'custom-title', sessionId: externalClaude, customTitle: 'Outside Claude' },
     ].map(row => JSON.stringify(row)).join('\n') + '\n');
+    const folderChat = 'fc9b5938-1152-44d8-8a55-1163c6d30b67';
+    await writeFile(join(claudeSessions, folderChat + '.jsonl'), JSON.stringify({
+      type: 'user', uuid: folderChat, sessionId: folderChat, cwd: directory,
+      timestamp: '2026-01-01T00:00:00.000Z', message: { role: 'user', content: 'Chat in a folder without Git' },
+    }) + '\n');
     const probe = createServer().listen(0, '127.0.0.1');
     await once(probe, 'listening');
     const address = probe.address();
@@ -167,11 +226,48 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
       return value.nativeSessions.some(session => session.title === 'Outside Claude')
         && value.nativeSessions.some(session => session.title === 'Outside Codex') ? value : undefined;
     });
-    const externalProject = listing.projects.find(project => project.id.startsWith('native-'));
+    const externalProject = listing.projects.find(project => project.id.startsWith('native-') && !project.historyOnly);
     assert.equal(externalProject?.path, await realpath(project));
-    assert.ok(listing.nativeSessions.every(session => session.projectId === externalProject?.id));
+    const folder = listing.projects.find(project => project.historyOnly);
+    assert.equal(folder?.path, await realpath(directory));
+    assert.equal(listing.nativeSessions.find(session => session.sessionId === folderChat)?.projectId, folder?.id);
+    assert.ok(listing.nativeSessions.filter(session => session.sessionId !== folderChat).every(session => session.projectId === externalProject?.id));
     assert.ok(listing.nativeSessions.some(session => session.title === 'A session tracked by the dashboard'));
     const outsideCodex = listing.nativeSessions.find(session => session.title === 'Outside Codex')!;
+    const conversation = (id: string, before?: string) =>
+      request<NativeConversation>('/native-sessions/' + encodeURIComponent(id) + '/messages' + (before ? '?before=' + before : ''));
+    assert.deepEqual(await conversation('claude:' + externalClaude), { messages: [
+      { role: 'user', text: 'Native Claude session' }, { role: 'assistant', text: 'Native Claude answer' },
+    ] });
+    const codexPage = await conversation(outsideCodex.id);
+    assert.deepEqual(codexPage, { older: 'older-turns', messages: [
+      { role: 'user', text: 'Native Codex question' }, { role: 'assistant', text: 'Native Codex answer' },
+    ] });
+    assert.deepEqual((await conversation(outsideCodex.id, codexPage.older)).messages.map(message => message.text), ['Older question', 'Older answer']);
+    const nativePath = (id: string) => '/native-sessions/' + encodeURIComponent(id);
+    for (const [agent, id] of [['claude', 'claude:' + externalClaude], ['codex', outsideCodex.id]]) {
+      const message = '--Keep working in this conversation\nwith this second line.';
+      const turn = await request<NativeTurn>(nativePath(id) + '/follow-up', { prompt: message });
+      await eventually(async () => {
+        const value = (await state()).nativeTurns?.[id];
+        return value?.id === turn.id && value.status !== 'running' ? value : undefined;
+      }).then(value => assert.equal(value.status, 'completed', value.error));
+      assert.deepEqual((await conversation(id)).messages.slice(-2), [
+        { role: 'user', text: message }, { role: 'assistant', text: 'Reply in the original ' + agent + ' chat' },
+      ]);
+    }
+    const stopPath = nativePath(outsideCodex.id);
+    const nativeWaiting = await request<NativeTurn>(stopPath + '/follow-up', { prompt: 'wait for stop' });
+    const duplicate = await fetch(origin + '/api' + stopPath + '/follow-up', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: 'duplicate' }),
+    });
+    assert.equal(duplicate.status, 409);
+    await request(stopPath + '/stop', {});
+    await eventually(async () => {
+      const turn = (await state()).nativeTurns?.[outsideCodex.id];
+      return turn?.id === nativeWaiting.id && turn.status === 'stopped' ? turn : undefined;
+    });
+    assert.deepEqual((await state()).runs, []);
     const renamed = await request<{ title: string }>('/native-sessions/' + encodeURIComponent(outsideCodex.id), { title: 'Renamed external session' }, 'PATCH');
     assert.equal(renamed.title, 'Renamed external session');
     assert.match(await readFile(join(codexHome, 'session_index.jsonl'), 'utf8'), /"thread_name":"Renamed external session"/);
@@ -206,10 +302,10 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     }
 
     const listingAfterRuns = await state();
-    const saved = listingAfterRuns.projects;
+    const saved = listingAfterRuns.projects.filter(project => !project.historyOnly);
     assert.equal(saved.length, 1);
-    assert.equal(listingAfterRuns.nativeSessions.length, 2);
-    assert.ok(listingAfterRuns.nativeSessions.every(session => session.projectId === saved[0].id));
+    assert.equal(listingAfterRuns.nativeSessions.length, 3);
+    assert.ok(listingAfterRuns.nativeSessions.filter(session => session.sessionId !== folderChat).every(session => session.projectId === saved[0].id));
     assert.ok(listingAfterRuns.nativeSessions.every(session => session.sessionId !== '6f302892-8cbe-4c7a-9d26-ae26a2984cf7'));
     const registered = await request<{ id: string }>('/projects', { path: project });
     assert.equal(registered.id, saved[0].id);

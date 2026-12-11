@@ -393,8 +393,23 @@ legend { margin-bottom: 5px; }
 .agent-status-refresh { justify-self: end; margin-top: -6px; }
 @media (max-width: 790px) { .project-sessions { max-height: 310px; } }
 .native-badge { font-size: 12px; color: var(--muted); }
-.native-session-detail { padding: 12px; overflow: auto; min-height: 0; overflow-wrap: anywhere; }
-.native-session-detail h3 { margin: 0 0 5px; }
+.native-session-detail { display: flex; flex: 1; flex-direction: column; gap: 6px; padding: 8px; min-height: 0; overflow-wrap: anywhere; }
+.conversation-header, .conversation-actions { display: flex; align-items: center; gap: 6px; }
+.conversation-header { justify-content: space-between; }
+.conversation-header h3 { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.conversation-actions { flex: 0 0 auto; }
+.conversation-messages .event { flex: 0 0 auto; }
+.conversation-messages .event-label { overflow-wrap: normal; }
+.conversation-messages > button { align-self: start; }
+.conversation-details { max-height: 48%; overflow: auto; color: var(--muted); }
+.conversation-details summary { cursor: pointer; padding: 3px; }
 .native-session-detail dl { margin: 12px 0; }
 .native-session-detail dt { color: var(--muted); }
 .native-session-detail dd { margin: 0 0 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+.project-review-grid { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 10px; }
+.project-review-grid > .panel { display: flex; flex-direction: column; height: clamp(320px, 65svh, 850px); }
+.session-search { position: sticky; top: 0; margin: 0; min-width: 0; }
+@media (max-width: 790px) {
+  .project-review-grid { grid-template-columns: minmax(0, 1fr); }
+  .project-review-grid > .project-panel { height: auto; }
+}

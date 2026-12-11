@@ -2,7 +2,7 @@ import { listSessions } from '@anthropic-ai/claude-agent-sdk';
 import { createHash } from 'node:crypto';
 import { readdir, realpath } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { basename, isAbsolute, join } from 'node:path';
+import { basename, isAbsolute, join, resolve } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import type { NativeSession, Project, Run } from '../src/types.ts';
 import { withCodexServer } from './codex-rpc.ts';
@@ -10,9 +10,9 @@ import { codexNames } from './native-titles.ts';
 import { execute, providerEnv } from './providers.ts';
 
 type Session = Omit<NativeSession, 'id' | 'projectId' | 'source'>;
-type GitCheckout = { path: string; main: string };
-type CatalogEntry = { session: Session; checkout: GitCheckout };
-const checkouts = new Map<string, { expires: number; checkout?: GitCheckout }>();
+type SessionFolder = { path: string; main: string; historyOnly?: boolean };
+type CatalogEntry = { session: Session; checkout: SessionFolder };
+const checkouts = new Map<string, { expires: number; checkout: SessionFolder }>();
 
 type CodexPage = {
   data: { id: string; name?: string | null; preview?: string; cwd?: string; updatedAt: number }[];
@@ -92,7 +92,7 @@ async function findCheckout(cwd: string) {
   if (!isAbsolute(cwd)) return;
   const cached = checkouts.get(cwd);
   if (cached && cached.expires > Date.now()) return cached.checkout;
-  let checkout: GitCheckout | undefined;
+  let checkout: SessionFolder;
   try {
     const options = { env: providerEnv, timeout: 2500 };
     const { stdout } = await execute('git', ['-C', cwd, 'rev-parse', '--show-toplevel'], options);
@@ -100,7 +100,10 @@ async function findCheckout(cwd: string) {
     const { stdout: entries } = await execute('git', ['-C', path, 'worktree', 'list', '--porcelain', '-z'], options);
     const main = entries.split('\0')[0]?.match(/^worktree (.*)$/s)?.[1];
     checkout = { path, main: (main && await realpath(main).catch(() => undefined)) || path };
-  } catch { /* A deleted checkout or session outside Git has no project to attach to. */ }
+  } catch {
+    const path = await realpath(cwd).catch(() => resolve(cwd));
+    checkout = { path, main: path, historyOnly: true };
+  }
   checkouts.set(cwd, { checkout, expires: Date.now() + 60_000 });
   return checkout;
 }
@@ -110,7 +113,7 @@ export async function loadNativeCatalog(previous: CatalogEntry[] = []): Promise<
   const sessions = results.flatMap((result, index) => result.status === 'fulfilled'
     ? result.value : previous.filter(entry => entry.session.agent === (index === 0 ? 'claude' : 'codex')).map(entry => entry.session));
   const folders = [...new Set(sessions.map(session => session.cwd))];
-  const resolved = new Map<string, GitCheckout>();
+  const resolved = new Map<string, SessionFolder>();
   for (let offset = 0; offset < folders.length; offset += 12) {
     await Promise.all(folders.slice(offset, offset + 12).map(async cwd => {
       const checkout = await findCheckout(cwd);
@@ -138,7 +141,11 @@ export function mergeNativeCatalog(catalog: CatalogEntry[], projects: Project[],
     seen.add(id);
     let project = projectByPath.get(checkout.main) ?? projectByPath.get(checkout.path);
     if (!project) {
-      project = { id: 'native-' + createHash('sha256').update(checkout.main).digest('hex').slice(0, 24), name: basename(checkout.main), path: checkout.main };
+      project = {
+        id: 'native-' + createHash('sha256').update(checkout.main).digest('hex').slice(0, 24),
+        name: basename(checkout.main) || checkout.main, path: checkout.main,
+        ...(checkout.historyOnly ? { historyOnly: true } : {}),
+      };
       projectByPath.set(project.path, project);
     }
     nativeSessions.push({

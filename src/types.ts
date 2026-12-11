@@ -5,7 +5,7 @@ export const agents = ['claude', 'codex', 'gemini'] as const;
 export type Agent = typeof agents[number];
 export const names: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 export type Status = 'running' | 'waiting' | 'review' | 'failed' | 'stopped' | 'reviewed';
-export type Project = { id: string; name: string; path: string };
+export type Project = { id: string; name: string; path: string; historyOnly?: boolean };
 export type Mcp = { id: string; name: string; url: string; tokenEnv: string };
 export type Run = {
   id: string; projectId: string; agent: Agent; title: string; task: string;
@@ -18,11 +18,17 @@ export type NativeSession = {
   id: string; projectId: string; agent: 'claude' | 'codex'; sessionId: string;
   title: string; cwd: string; updated: number; archivedAt?: number; source: 'native';
 };
+export type NativeConversation = {
+  messages: { role: 'user' | 'assistant'; text: string }[];
+  older?: string;
+};
+export type NativeTurn = { id: string; status: 'running' | 'completed' | 'failed' | 'stopped'; error?: string };
 export type ProjectSession = Run | NativeSession;
 export const isNativeSession = (session: ProjectSession): session is NativeSession => 'source' in session;
 
 export type State = {
   projects: Project[]; mcps: Mcp[]; runs: Run[]; nativeSessions: NativeSession[]; nativeSessionsLoading?: boolean;
+  nativeTurns?: Record<string, NativeTurn>;
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };

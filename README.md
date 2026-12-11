@@ -59,8 +59,18 @@ surface in the activity log, where you can ask for a different approach.
 
 ## Session history
 
-Expand a repository under **Projects** to view its sessions. Use the pencil
-beside a session to rename it. For linked Claude Code and Codex sessions, the
+Expand a repository or working folder under **Projects** to view its sessions.
+Search by project name or chat title, then select a Claude Code or Codex chat
+marked **Native** to read its saved prompts and replies. **Load older messages**
+pages back through the conversation. **Session details** contains the working
+folder and a command to resume the chat in its original agent.
+
+Use **Send** to continue an open native chat in its original working folder.
+The dashboard uses the installed agent and its existing sign-in, and the reply
+is saved in the same conversation. Wait for any turn already running in the
+original app to finish before sending a follow-up here.
+
+Use the pencil beside a session to rename it. For linked Claude Code and Codex sessions, the
 dashboard also saves the name in the agent's native session. Renames made in
 either agent appear in the dashboard while it is open. Gemini can send title
 updates while its session is connected.
