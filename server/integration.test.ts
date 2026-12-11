@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -65,7 +65,13 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
   try {
     const bin = join(directory, 'bin');
     const project = join(directory, 'Workspace', 'repo');
-    await Promise.all([mkdir(bin), mkdir(project, { recursive: true }), mkdir(join(directory, '.gemini'))]);
+    const claudeHome = join(directory, 'claude');
+    const claudeSessions = join(claudeHome, 'projects', '-fixture');
+    const codexHome = join(directory, 'codex');
+    await Promise.all([
+      mkdir(bin), mkdir(project, { recursive: true }), mkdir(join(directory, '.gemini')),
+      mkdir(claudeSessions, { recursive: true }), mkdir(codexHome),
+    ]);
     await writeFile(join(directory, '.gemini', 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }));
     for (const name of ['claude', 'codex', 'gemini']) await writeFile(join(bin, name), fixture, { mode: 0o700 });
     await execute('git', ['init', project]);
@@ -81,7 +87,7 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     await once(probe, 'close');
 
     server = spawn(process.execPath, ['server/index.ts'], {
-      env: { ...process.env, PATH: bin + ':' + process.env.PATH, GEMINI_CLI_HOME: directory, VILLAGE_DATA_DIR: join(directory, 'data'), VILLAGE_PORT: String(port) },
+      env: { ...process.env, PATH: bin + ':' + process.env.PATH, GEMINI_CLI_HOME: directory, CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: codexHome, VILLAGE_DATA_DIR: join(directory, 'data'), VILLAGE_PORT: String(port) },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let errors = '';
@@ -170,6 +176,46 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     assert.ok((await request<Log[]>('/runs/' + long.id + '/logs')).length);
     const result = await execute('git', ['-C', project, 'status', '--porcelain']);
     assert.equal(result.stdout, '');
+
+    const beforeNames = await state();
+    const claudeRun = beforeNames.runs.find(run => run.agent === 'claude')!;
+    const codexRun = beforeNames.runs.find(run => run.id === long.id)!;
+    const transcript = join(claudeSessions, claudeRun.sessionId + '.jsonl');
+    await writeFile(transcript, JSON.stringify({
+      type: 'user', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e1', sessionId: claudeRun.sessionId,
+      timestamp: '2026-01-01T00:00:00.000Z', cwd: project, message: { role: 'user', content: 'Native title test' },
+    }) + '\n');
+    async function renameClaude(title: string) {
+      await execute(process.execPath, ['--input-type=module', '-e',
+        'import { renameSession } from "@anthropic-ai/claude-agent-sdk"; await renameSession(process.argv[1], process.argv[2]);',
+        claudeRun.sessionId!, title], { env: { ...process.env, CLAUDE_CONFIG_DIR: claudeHome } });
+    }
+    const codexIndex = join(codexHome, 'session_index.jsonl');
+    async function renameCodex(title: string, updatedAt: string) {
+      await appendFile(codexIndex, JSON.stringify({ id: codexRun.sessionId, thread_name: title, updated_at: updatedAt }) + '\n');
+    }
+    await Promise.all([renameClaude('Native Claude name'), renameCodex('Native Codex name', '2026-01-01T01:00:00Z')]);
+    const waitTitle = (run: Run, title: string) => eventually(async () => {
+      const session = await find(run.id);
+      return session?.title === title ? session : undefined;
+    });
+    await Promise.all([waitTitle(claudeRun, 'Native Claude name'), waitTitle(codexRun, 'Native Codex name')]);
+    await request('/runs/' + codexRun.id, { title: 'Edited in dashboard' }, 'PATCH');
+    assert.equal((await find(codexRun.id))?.title, 'Edited in dashboard');
+    const live = await fetch(origin + '/api/events', { signal: AbortSignal.timeout(8000) });
+    assert.ok(live.body);
+    const reader = live.body.getReader();
+    try {
+      await reader.read();
+      await Promise.all([renameClaude('Claude renamed again'), renameCodex('Codex renamed again', '2026-01-01T02:00:00Z')]);
+      for (;;) {
+        const event = await reader.read();
+        assert.equal(event.done, false);
+        const { runs } = await state();
+        if (runs.find(run => run.id === claudeRun.id)?.title === 'Claude renamed again'
+          && runs.find(run => run.id === codexRun.id)?.title === 'Codex renamed again') break;
+      }
+    } finally { await reader.cancel().catch(() => {}); }
   } finally {
     if (server && server.exitCode === null) {
       server.kill('SIGTERM');

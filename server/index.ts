@@ -14,6 +14,7 @@ import { z } from 'zod';
 import { agents, canBulkArchive, type Diff, type Log, type Mcp, type Project, type Run, type State } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
+import { readNativeTitles } from './native-titles.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -66,6 +67,33 @@ function getRun(id: string) {
   if (!row) throw new AppError(404, 'Run not found.');
   return JSON.parse(row.value) as Run;
 }
+const titleInterval = 2500;
+let lastTitleCheck = 0;
+let checkingTitles = false;
+function syncNativeTitles(runs: Run[]) {
+  if (checkingTitles || Date.now() - lastTitleCheck < titleInterval - 100) return;
+  checkingTitles = true;
+  lastTitleCheck = Date.now();
+  void readNativeTitles(runs).then(names => {
+    for (const [id, name] of names) {
+      const run = getRun(id);
+      const title = name.title.trim().replace(/\s+/g, ' ').slice(0, 500);
+      if (!title || run.nativeTitleRevision === name.revision) continue;
+      run.nativeTitleRevision = name.revision;
+      run.title = title;
+      run.titleSource = 'native';
+      saveRun(run);
+      changed();
+    }
+  }).catch(error => console.error('Unable to read native session titles', error))
+    .finally(() => { checkingTitles = false; });
+}
+
+const titleTimer = setInterval(() => {
+  if (subscribers.size) syncNativeTitles(listRuns());
+}, titleInterval);
+titleTimer.unref();
+
 function terminate(child: ChildProcess, signal: NodeJS.Signals) {
   if (!child.pid) return;
   try { process.kill(-child.pid, signal); }
@@ -252,7 +280,11 @@ app.setErrorHandler((error, _req, reply) => {
   return reply.code(status).send({ error: status === 500 ? 'The runner could not complete this request.' : detail.message });
 });
 
-app.get('/api/state', () => ({ projects: listProjects(), mcps: listMcps(), runs: listRuns(), providers }));
+app.get('/api/state', () => {
+  const runs = listRuns();
+  syncNativeTitles(runs);
+  return { projects: listProjects(), mcps: listMcps(), runs, providers };
+});
 app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });
 app.get('/api/events', (req, reply) => {
   reply.hijack();
@@ -263,7 +295,7 @@ app.get('/api/events', (req, reply) => {
   const heartbeat = setInterval(() => {
     if (!response.write(': heartbeat\n\n')) response.destroy();
   }, 20_000);
-  req.raw.on('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
+  response.once('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
 });
 
 const idSchema = z.uuid();
@@ -495,6 +527,7 @@ app.post('/api/runs/:id/review', async req => {
 if (existsSync(join(root, 'dist', 'index.html'))) await app.register(fastifyStatic, { root: join(root, 'dist') });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
+    clearInterval(titleTimer);
     for (const active of processes.values()) { active.interruption = 'stop'; terminate(active.child, 'SIGTERM'); }
     for (const subscriber of subscribers) subscriber.end();
     void app.close();
