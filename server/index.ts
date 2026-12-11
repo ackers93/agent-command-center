@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
@@ -24,6 +24,8 @@ import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, e
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const data = resolve(process.env.VILLAGE_DATA_DIR ?? join(root, '.local'));
 const port = Number(process.env.VILLAGE_PORT ?? 4317);
+const codeFolder = resolve(expandHome(defaultRepositoryPath));
+const workspaceRoot = await realpath(codeFolder).catch(() => codeFolder);
 await mkdir(data, { recursive: true, mode: 0o700 });
 const db = new DatabaseSync(join(data, 'village.sqlite'));
 db.exec(`
@@ -347,7 +349,7 @@ app.get('/api/state', () => {
   const runs = listRuns();
   syncNativeTitles(runs);
   void syncNativeCatalog();
-  return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), mcps: listMcps(), runs, providers,
+  return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), workspaceRoot, mcps: listMcps(), runs, providers,
     nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns), nativeReviews: listNativeReviews() };
 });
 app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });

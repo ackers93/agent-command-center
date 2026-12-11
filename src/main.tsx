@@ -88,8 +88,8 @@ function InboxRows({ entries, open, projects, compact = false }: {
 
 const fileLabel = (count: number) => count + (count === 1 ? ' file' : ' files');
 
-function ProjectSessions({ projects, sessions, selected, open, refresh, loading, searchable }: {
-  projects: Project[]; sessions: ProjectSession[]; selected?: ProjectSession;
+function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, refresh, loading, searchable }: {
+  projects: Project[]; sessions: ProjectSession[]; workspaceRoot: string; selected?: ProjectSession;
   open: (session: ProjectSession) => void; refresh: () => Promise<void>; loading?: boolean;
   searchable?: boolean;
 }) {
@@ -143,39 +143,54 @@ function ProjectSessions({ projects, sessions, selected, open, refresh, loading,
     </div>;
   }
 
+  const visibleGroups = projects.flatMap(project => {
+    const matchesProject = !query || [project.name, project.path].some(value => value.toLowerCase().includes(query));
+    const sessions = (byProject.get(project.id) ?? []).filter(run => matchesProject || run.title.toLowerCase().includes(query))
+      .sort((a, b) => b.updated - a.updated);
+    return matchesProject || sessions.length ? [{ project, sessions }] : [];
+  });
+  const isHistoryFolder = (project: Project) => !!project.historyOnly && project.path !== workspaceRoot;
+  const projectGroups = visibleGroups.filter(({ project }) => !isHistoryFolder(project));
+  const historyGroups = visibleGroups.filter(({ project }) => isHistoryFolder(project));
+
+  function groupRow({ project, sessions }: (typeof visibleGroups)[number], defaultOpen = false) {
+    const active = sessions.filter(run => !run.archivedAt);
+    const archived = sessions.filter(run => run.archivedAt);
+    const isOpen = query ? true : expanded[project.id] ?? defaultOpen;
+    const bulk = active.filter(session => !isNativeSession(session) && canBulkArchive(session)).length;
+    return <div className="project-group" key={project.id}>
+      <button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
+        title={project.path} onClick={() => setExpanded(previous => ({ ...previous, [project.id]: !isOpen }))}>
+        <ChevronRight size={15} />{project.historyOnly ? <FolderOpen size={16} /> : <FolderGit2 size={16} />}
+        <span className="project-name"><strong>{project.name}</strong>
+          {isHistoryFolder(project) && <small>{project.path}</small>}
+        </span>
+        <span className="nav-count" title={`${active.length} sessions`}>{active.length}</span>
+      </button>
+      {isOpen && <div className="project-children" id={'sessions-' + project.id}>
+        {active.length ? active.map(sessionRow) : <p className="muted project-empty">No open sessions</p>}
+        {bulk > 0 && <button className="text-button archive-finished" type="button" disabled={archiving === project.id}
+          onClick={() => void archiveFinished(project)}><Archive size={14} /> Archive finished ({bulk})</button>}
+        {archived.length > 0 && <details className="project-archive" open={query ? true : undefined}>
+          <summary>Archived ({archived.length})</summary>
+          {archived.map(sessionRow)}
+        </details>}
+      </div>}
+    </div>;
+  }
+
   return <div className="project-sessions">
     {searchable && <input className="session-search" type="search" aria-label="Find a chat" placeholder="Find a chat or project"
       value={search} onChange={event => setSearch(event.target.value)} />}
     {error && <p className="error" role="alert">{error}</p>}
     {loading && <p className="muted project-empty" role="status">Looking for local chats…</p>}
-    {query && !projects.some(project => [project.name, project.path, ...(byProject.get(project.id) ?? []).map(run => run.title)]
-      .some(value => value.toLowerCase().includes(query))) && <p className="muted project-empty">No matching chats or projects.</p>}
-    {projects.map((project, index) => {
-      const matchesProject = !query || [project.name, project.path].some(value => value.toLowerCase().includes(query));
-      const sessions = (byProject.get(project.id) ?? []).filter(run => matchesProject || run.title.toLowerCase().includes(query))
-        .sort((a, b) => b.updated - a.updated);
-      if (!matchesProject && !sessions.length) return null;
-      const active = sessions.filter(run => !run.archivedAt);
-      const archived = sessions.filter(run => run.archivedAt);
-      const isOpen = query ? true : expanded[project.id] ?? (index === 0 && !selectedProject);
-      const bulk = active.filter(session => !isNativeSession(session) && canBulkArchive(session)).length;
-      return <div className="project-group" key={project.id}>
-        <button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
-          title={project.path} onClick={() => setExpanded(previous => ({ ...previous, [project.id]: !isOpen }))}>
-          <ChevronRight size={15} />{project.historyOnly ? <FolderOpen size={16} /> : <FolderGit2 size={16} />}<strong>{project.name}</strong>
-          <span className="nav-count" title={`${active.length} sessions`}>{active.length}</span>
-        </button>
-        {isOpen && <div className="project-children" id={'sessions-' + project.id}>
-          {active.length ? active.map(sessionRow) : <p className="muted project-empty">No open sessions</p>}
-          {bulk > 0 && <button className="text-button archive-finished" type="button" disabled={archiving === project.id}
-            onClick={() => void archiveFinished(project)}><Archive size={14} /> Archive finished ({bulk})</button>}
-          {archived.length > 0 && <details className="project-archive" open={query ? true : undefined}>
-            <summary>Archived ({archived.length})</summary>
-            {archived.map(sessionRow)}
-          </details>}
-        </div>}
-      </div>;
-    })}
+    {query && !visibleGroups.length && <p className="muted project-empty">No matching chats or projects.</p>}
+    {projectGroups.map((group, index) => groupRow(group, index === 0 && !selectedProject))}
+    {!!historyGroups.length && <details className="other-chat-history"
+      open={query || historyGroups.some(group => group.project.id === selectedProject) ? true : undefined}>
+      <summary><FolderOpen size={16} /> Other chat history</summary>
+      <div className="other-chat-folders">{historyGroups.map(group => groupRow(group))}</div>
+    </details>}
     {renameRun && <RenameSessionDialog run={renameRun} refresh={refresh} close={() => setRenameRun(undefined)} />}
   </div>;
 }
@@ -922,7 +937,8 @@ function App() {
                 <div className="panel-head"><div><FolderGit2 size={19} /><h2>Projects</h2></div>
                   <button className="icon-button" aria-label="Add project" title="Add project" onClick={() => showDialog('project')}><Plus size={17} /></button>
                 </div>
-                <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />
+                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot}
+                  selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />
               </section>
 
               <section className="panel activity-panel" ref={activityBox} aria-label="Agent activity">
@@ -968,14 +984,14 @@ function App() {
             </div>
           </> : data && page === 'runs' ? <>
             <div className="page-heading"><div><h1>Sessions</h1><p>Open and archived sessions by repository.</p></div></div>
-            <section className="panel"><ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative}
+            <section className="panel"><ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} selected={selected ?? selectedNative}
               open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} /></section>
           </> : data && page === 'projects' ? <>
             <div className="page-heading"><div><h1>Projects</h1><p>Browse agent chats by repository or working folder.</p></div>
               <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>
             <div className="project-review-grid">
               <section className="panel project-panel" aria-label="Project chats">
-                <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative}
+                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} selected={selected ?? selectedNative}
                   open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} searchable />
               </section>
               <section className="panel activity-panel" ref={activityBox} aria-label="Chat history">

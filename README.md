@@ -60,6 +60,8 @@ surface in the activity log, where you can ask for a different approach.
 ## Session history
 
 Expand a repository or working folder under **Projects** to view its sessions.
+Chats from scratch folders and old checkout paths are grouped under **Other
+chat history**. Chats started directly in `~/Desktop/code` stay under **code**.
 Search by project name or chat title, then select a Claude Code or Codex chat
 marked **Native** to read its saved prompts and replies. **Load older messages**
 pages back through the conversation. **Session details** contains the working

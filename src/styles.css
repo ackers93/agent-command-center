@@ -401,7 +401,14 @@ legend { margin-bottom: 5px; }
   width: 100%; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 5px 6px;
   text-align: left; border: 1px solid var(--line); border-radius: 5px 2px; background: var(--plate); min-height: 37px;
 }
-.project-toggle strong, .project-session .session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-toggle .project-name, .project-session .session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-name strong, .project-name small { display: block; overflow: hidden; text-overflow: ellipsis; }
+.project-name small { font-family: ui-monospace, monospace; font-size: 11px; color: var(--muted); }
+.other-chat-history { min-width: 0; }
+.other-chat-history > summary { display: flex; align-items: center; gap: 6px; cursor: pointer; padding: 6px; color: var(--muted); }
+.other-chat-history > summary::before { content: '▸'; }
+.other-chat-history[open] > summary::before { content: '▾'; }
+.other-chat-folders { display: grid; gap: 5px; padding: 0 0 3px 6px; }
 .project-toggle:hover, .project-session:hover { background: var(--inset); }
 .project-toggle[aria-expanded=true] > svg:first-child { transform: rotate(90deg); }
 .project-children { margin-left: 8px; padding: 5px 0 0 6px; border-left: 1px solid var(--line); display: grid; gap: 4px; }

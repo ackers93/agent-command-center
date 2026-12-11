@@ -32,6 +32,7 @@ export const isNativeSession = (session: ProjectSession): session is NativeSessi
 
 export type State = {
   projects: Project[]; mcps: Mcp[]; runs: Run[]; nativeSessions: NativeSession[]; nativeSessionsLoading?: boolean;
+  workspaceRoot: string;
   nativeTurns?: Record<string, NativeTurn>;
   nativeReviews: NativeReview[];
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
