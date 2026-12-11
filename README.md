@@ -59,9 +59,21 @@ surface in the activity log, where you can ask for a different approach.
 
 ## Session history
 
+Use **New chat** to start a Claude, Codex, or Gemini conversation without a
+repository. Continue it from **Sessions → Standalone chats**. Each chat uses
+its own local folder. You can select MCP connections when starting it.
+When the chat is idle, choose **Attach repo** to continue that same conversation
+with a repository. The chat moves under the project's history, and future
+repository edits go into a separate Git worktree for diff review.
+
 Expand a repository or working folder under **Projects** to view its sessions.
 Chats from scratch folders and old checkout paths are grouped under **Other
 chat history**. Chats started directly in `~/Desktop/code` stay under **code**.
+Search by project name, path, or chat title. Sort by name, recent activity,
+or chat count and filter by folder type or agent.
+Use the trash icon beside a project or chat to remove it from the dashboard.
+Projects and chats can be restored from **Trash**. This keeps local files and
+the agent's original conversation on your Mac.
 Search by project name or chat title, then select a Claude Code or Codex chat
 marked **Native** to read its saved prompts and replies. **Load older messages**
 pages back through the conversation. **Session details** contains the working

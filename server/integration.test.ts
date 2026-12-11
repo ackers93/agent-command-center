@@ -26,6 +26,14 @@ const sid = '6f302892-8cbe-4c7a-9d26-ae26a2984cf7';
 const externalClaudeId = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
 const externalCodexId = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
 const joinPath = require('node:path').join;
+const attachedRepo = request => {
+  const value = request.split('The repository attached to this chat is checked out at ')[1]?.split('. Use that directory')[0];
+  if (!value) return process.cwd();
+  const path = JSON.parse(value);
+  if (require('node:path').dirname(fs.realpathSync(path)) !== process.cwd()) throw new Error('Original chat working directory changed');
+  if (!fs.existsSync(joinPath(path, '.git'))) throw new Error('No attached Git worktree');
+  return path;
+};
 const codexFollowup = process.env.CODEX_HOME && joinPath(process.env.CODEX_HOME, 'fixture-followup.json');
 const releasePath = agent => joinPath(process.env.CODEX_HOME, agent + '-release');
 const whenReleased = (agent, finish) => {
@@ -128,9 +136,10 @@ if (name === 'codex' && args[0] === 'app-server') {
       return respond({ sessionId: sid });
     }
     if (message.method !== 'session/prompt') return;
-    const prompt = message.params.prompt[0].text.split('\\n\\nIf you')[0];
+    const request = message.params.prompt[0].text;
+    const prompt = request.split('\\n\\nIf you')[0];
     const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished gemini';
-    fs.writeFileSync('gemini.txt', text + '\\n');
+    fs.writeFileSync(joinPath(attachedRepo(request), 'gemini.txt'), text + '\\n');
     print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
     respond({ stopReason: 'end_turn' });
   });
@@ -173,13 +182,16 @@ if (name === 'codex' && args[0] === 'app-server') {
 const prompt = args.at(-1).split('\\n\\nIf you')[0];
 const config = args.join(' ');
 if (!config.includes('https://example.com/mcp')) throw new Error('MCP config was not passed');
+if (name === 'codex' && require('node:path').basename(require('node:path').dirname(process.cwd())) === 'chats' && !args.includes('--skip-git-repo-check')) {
+  throw new Error('Standalone Codex chat was not allowed to run outside Git');
+}
 if ((prompt.includes('follow-up') || prompt.includes('redirected')) && !args.includes(sid)) throw new Error('Provider session was not resumed');
 if (name === 'claude') print({ type: 'system', subtype: 'init', session_id: sid });
 if (name === 'codex') print({ type: 'thread.started', thread_id: sid });
 const send = () => {
   if (prompt.includes('long turn')) return;
   const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished ' + name;
-  fs.writeFileSync(name + '.txt', text + '\\n');
+  fs.writeFileSync(joinPath(attachedRepo(args.at(-1)), name + '.txt'), text + '\\n');
   const response = text + '\\nSESSION_TITLE: Fixture ' + name;
   if (name === 'claude') print({ type: 'assistant', message: { content: [{ type: 'text', text: response }] } });
   if (name === 'codex') print({ type: 'item.completed', item: { type: 'agent_message', text: response } });
@@ -381,6 +393,10 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ prompt: 'duplicate' }),
     });
     assert.equal(duplicate.status, 409);
+    const activeTrash = await fetch(origin + '/api/trash', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ kind: 'chat', id: outsideCodex.id }),
+    });
+    assert.equal(activeTrash.status, 409);
     await request(stopPath + '/stop', {});
     await eventually(async () => {
       const turn = (await state()).nativeTurns?.[outsideCodex.id];
@@ -391,6 +407,15 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     const renamed = await request<{ title: string }>('/native-sessions/' + encodeURIComponent(outsideCodex.id), { title: 'Renamed external session' }, 'PATCH');
     assert.equal(renamed.title, 'Renamed external session');
     assert.match(await readFile(join(codexHome, 'session_index.jsonl'), 'utf8'), /"thread_name":"Renamed external session"/);
+    const nativeMessages = await conversation(outsideCodex.id);
+    const nativeTrash = { kind: 'chat', id: outsideCodex.id };
+    await request('/trash', nativeTrash);
+    const nativeHidden = await state();
+    assert.ok(!nativeHidden.nativeSessions.some(session => session.id === outsideCodex.id));
+    assert.ok(nativeHidden.trash.some(item => item.id === outsideCodex.id && item.title === renamed.title));
+    assert.equal((await fetch(origin + '/api' + stopPath + '/messages')).status, 404);
+    await request('/trash/restore', nativeTrash);
+    assert.deepEqual(await conversation(outsideCodex.id), nativeMessages);
     const mcp = await request<{ id: string }>('/mcps', { name: 'docs', url: 'https://example.com/mcp' });
     const start = (agent: Agent, task: string, projectId?: string) => request<Run>('/runs', {
       agent, ...(projectId ? { projectId } : { repositoryPath: project }), task, mcpIds: [mcp.id],
@@ -429,6 +454,23 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     assert.ok(listingAfterRuns.nativeSessions.every(session => session.sessionId !== '6f302892-8cbe-4c7a-9d26-ae26a2984cf7'));
     const registered = await request<{ id: string }>('/projects', { path: project });
     assert.equal(registered.id, saved[0].id);
+    const managed = listingAfterRuns.runs.find(run => run.agent === 'codex')!;
+    await request('/trash', { kind: 'chat', id: managed.id });
+    const managedHidden = await state();
+    assert.ok(!managedHidden.runs.some(run => run.id === managed.id));
+    assert.ok(!managedHidden.nativeSessions.some(session => session.sessionId === managed.sessionId));
+    await request('/trash', { kind: 'project', id: registered.id });
+    const projectHidden = await state();
+    assert.ok(!projectHidden.projects.some(project => project.id === registered.id));
+    assert.equal(projectHidden.runs.length, 0);
+    assert.equal(projectHidden.nativeSessions.length, 1);
+    assert.match(await readFile(join(project, 'README.md'), 'utf8'), /^original/);
+    await request('/trash/restore', { kind: 'project', id: saved[0].path });
+    const projectRestored = await state();
+    assert.equal(projectRestored.runs.length, listingAfterRuns.runs.length - 1);
+    assert.equal(projectRestored.nativeSessions.length, listingAfterRuns.nativeSessions.length);
+    await request('/trash/restore', { kind: 'chat', id: managed.id });
+    assert.equal((await find(managed.id))?.status, 'reviewed');
     const long = await start('codex', 'long turn', registered.id);
     await eventually(async () => (await find(long.id))?.sessionId || undefined);
     const cannotArchive = await fetch(origin + '/api/runs/' + long.id, {
@@ -485,6 +527,43 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
           && runs.find(run => run.id === codexRun.id)?.title === 'Codex renamed again') break;
       }
     } finally { await reader.cancel().catch(() => {}); }
+
+    const standalone = await Promise.all((['claude', 'codex', 'gemini'] as const).map(agent =>
+      request<Run>('/chats', { agent, task: 'Start a standalone conversation', mcpIds: [mcp.id] })));
+    const chatGroup = (await state()).projects.find(project => project.standalone);
+    assert.equal(chatGroup?.name, 'Standalone chats');
+    assert.equal(new Set(standalone.map(chat => chat.worktree)).size, standalone.length);
+    await Promise.all(standalone.map(async chat => {
+      assert.equal(chat.projectId, chatGroup?.id);
+      assert.equal(chat.base, null);
+      await assert.rejects(execute('git', ['-C', chat.worktree, 'rev-parse', '--show-toplevel']));
+      const first = await waitStatus(chat.id, 'reviewed');
+      assert.ok(first.sessionId);
+      await request('/runs/' + chat.id + '/follow-up', { prompt: 'Follow-up without a repo' });
+      const second = await waitStatus(chat.id, 'reviewed');
+      assert.equal(second.sessionId, first.sessionId);
+      const events = await request<Log[]>('/runs/' + chat.id + '/logs');
+      assert.deepEqual(events.filter(event => event.kind === 'user').map(event => event.text), [
+        'Start a standalone conversation', 'Follow-up without a repo',
+      ]);
+      assert.ok(events.filter(event => event.kind === 'agent').length >= 2);
+      assert.equal((await fetch(origin + '/api/runs/' + chat.id + '/diff')).status, 409);
+      await writeFile(join(chat.worktree, 'earlier-note.txt'), 'An artifact from the standalone conversation.');
+      const attached = await request<Run>('/runs/' + chat.id + '/repository', { repositoryPath: project });
+      assert.equal(attached.id, chat.id);
+      assert.equal(attached.sessionId, first.sessionId);
+      assert.equal(attached.chatCwd, chat.worktree);
+      assert.equal(attached.projectId, registered.id);
+      assert.ok(attached.base);
+      assert.equal(await readFile(join(chat.worktree, 'earlier-note.txt'), 'utf8'), 'An artifact from the standalone conversation.');
+      assert.deepEqual(await request<Log[]>('/runs/' + chat.id + '/logs'), events);
+      await request('/runs/' + chat.id + '/follow-up', { prompt: 'Follow-up in the attached repo' });
+      const afterAttachment = await waitStatus(chat.id, 'review');
+      assert.equal(afterAttachment.sessionId, first.sessionId);
+      const diff = await request<Diff>('/runs/' + chat.id + '/diff');
+      assert.match(diff.patch, new RegExp('\\+Finished ' + chat.agent));
+      assert.doesNotMatch(diff.patch, /earlier-note/);
+    }));
   } finally {
     if (server && server.exitCode === null) {
       server.kill('SIGTERM');

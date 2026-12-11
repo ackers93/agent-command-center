@@ -3,18 +3,18 @@ import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
-  Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, Pencil, Plus, Plug, RefreshCw,
+  Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
 import { parsePatch } from './diff.ts';
 
-type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects';
-type Dialog = 'run' | 'project' | 'mcp';
+type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash';
+type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
 type ActivityTab = 'activity' | 'diff';
 type Selection = { agent: Agent; runId?: string; tab: ActivityTab; reviewTurnId?: string };
 type InboxEntry = { kind: 'run'; run: Run } | { kind: 'native'; session: NativeSession; review: NativeReview };
@@ -30,6 +30,7 @@ const statuses: Record<Status, string> = {
   failed: 'Failed', stopped: 'Stopped', reviewed: 'Reviewed',
 };
 const needsAttention = (run: Run) => !run.archivedAt && ['waiting', 'review', 'failed', 'stopped'].includes(run.status);
+const runStatusLabel = (run: Run) => run.base === null && run.status === 'reviewed' ? 'Reply ready' : statuses[run.status];
 const listings: Record<Agent, { setup: string; command: string }> = {
   claude: { setup: 'Install Claude Code', command: 'claude auth login' },
   codex: { setup: 'Install Codex CLI', command: 'codex login' },
@@ -56,8 +57,8 @@ function AgentIcon({ agent, small = false }: { agent: Agent; small?: boolean }) 
   </span>;
 }
 
-function StatusChip({ status }: { status: Status }) {
-  return <span className={`status-chip ${status}`}><i />{statuses[status]}</span>;
+function StatusChip({ status, label = statuses[status] }: { status: Status; label?: string }) {
+  return <span className={`status-chip ${status}`}><i />{label}</span>;
 }
 
 function Empty({ inbox = false }: { inbox?: boolean }) {
@@ -87,18 +88,24 @@ function InboxRows({ entries, open, projects, compact = false }: {
 }
 
 const fileLabel = (count: number) => count + (count === 1 ? ' file' : ' files');
+type TrashTarget = Pick<TrashItem, 'kind' | 'id' | 'title'>;
+type ProjectFilters = { sort: 'name' | 'reverse' | 'recent' | 'count'; folders: 'all' | 'git' | 'history'; agent: 'all' | Agent };
+const defaultFilters: ProjectFilters = { sort: 'name', folders: 'all', agent: 'all' };
 
-function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, refresh, loading, searchable }: {
+function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, refresh, loading, filters, setFilters, onTrash }: {
   projects: Project[]; sessions: ProjectSession[]; workspaceRoot: string; selected?: ProjectSession;
   open: (session: ProjectSession) => void; refresh: () => Promise<void>; loading?: boolean;
-  searchable?: boolean;
+  filters?: ProjectFilters; setFilters?: (filters: ProjectFilters) => void; onTrash: (target: TrashTarget) => void;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [archiving, setArchiving] = useState<string>();
   const [renameRun, setRenameRun] = useState<ProjectSession>();
+  const [trashTarget, setTrashTarget] = useState<TrashTarget>();
   const [error, setError] = useState('');
   const [search, setSearch] = useState('');
   const query = search.trim().toLowerCase();
+  const terms = query.split(/\s+/).filter(Boolean);
+  const { sort, folders, agent } = filters ?? defaultFilters;
   const selectedProject = selected?.projectId;
   useEffect(() => {
     if (selectedProject) setExpanded(previous => ({ ...previous, [selectedProject]: true }));
@@ -131,25 +138,37 @@ function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, re
     const native = isNativeSession(run);
     return <div className="session-list-row" key={run.id}>
       <button className="project-session" type="button" aria-current={selected?.id === run.id ? 'true' : undefined}
-        title={`${run.title} · ${names[run.agent]} · ${native ? 'Native session' : statuses[run.status]}`} onClick={() => open(run)}>
+        title={`${run.title} · ${names[run.agent]} · ${native ? 'Native session' : runStatusLabel(run)}`} onClick={() => open(run)}>
         <AgentIcon agent={run.agent} small />
         <span className="sr-only">{names[run.agent]}:</span><span className="session-name">{run.title}</span>
         {native ? <span className="native-badge">Native</span>
-          : !run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={statuses[run.status]} />}
+          : !run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={runStatusLabel(run)} />}
       </button>
       <button className="icon-button" type="button" title="Rename session" aria-label={`Rename ${run.title}`} onClick={() => setRenameRun(run)}>
         <Pencil size={14} />
       </button>
+      <button className="icon-button trash-action" type="button" title="Move chat to Trash" aria-label={`Move chat ${run.title} to Trash`}
+        onClick={() => setTrashTarget({ kind: 'chat', id: run.id, title: run.title })}><Trash2 size={14} /></button>
     </div>;
   }
 
+  const isHistoryFolder = (project: Project) => !!project.historyOnly && !project.standalone && project.path !== workspaceRoot;
   const visibleGroups = projects.flatMap(project => {
-    const matchesProject = !query || [project.name, project.path].some(value => value.toLowerCase().includes(query));
-    const sessions = (byProject.get(project.id) ?? []).filter(run => matchesProject || run.title.toLowerCase().includes(query))
+    if ((folders === 'git' && project.historyOnly) || (folders === 'history' && !project.historyOnly)) return [];
+    const folderText = (project.name + ' ' + project.path).toLowerCase();
+    const matches = (text: string) => terms.every(term => text.includes(term));
+    const sessions = (byProject.get(project.id) ?? []).filter(run =>
+      (agent === 'all' || run.agent === agent) && matches(folderText + ' ' + run.title.toLowerCase()))
       .sort((a, b) => b.updated - a.updated);
-    return matchesProject || sessions.length ? [{ project, sessions }] : [];
+    return sessions.length || (agent === 'all' && matches(folderText)) ? [{ project, sessions }] : [];
+  }).sort((a, b) => {
+    const alphabetical = a.project.name.localeCompare(b.project.name, undefined, { numeric: true, sensitivity: 'base' })
+      || a.project.path.localeCompare(b.project.path);
+    if (sort === 'reverse') return -alphabetical;
+    if (sort === 'recent') return (b.sessions[0]?.updated ?? 0) - (a.sessions[0]?.updated ?? 0) || alphabetical;
+    if (sort === 'count') return b.sessions.length - a.sessions.length || alphabetical;
+    return alphabetical;
   });
-  const isHistoryFolder = (project: Project) => !!project.historyOnly && project.path !== workspaceRoot;
   const projectGroups = visibleGroups.filter(({ project }) => !isHistoryFolder(project));
   const historyGroups = visibleGroups.filter(({ project }) => isHistoryFolder(project));
 
@@ -159,14 +178,15 @@ function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, re
     const isOpen = query ? true : expanded[project.id] ?? defaultOpen;
     const bulk = active.filter(session => !isNativeSession(session) && canBulkArchive(session)).length;
     return <div className="project-group" key={project.id}>
-      <button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
+      <div className={project.standalone ? undefined : 'project-row'}><button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
         title={project.path} onClick={() => setExpanded(previous => ({ ...previous, [project.id]: !isOpen }))}>
-        <ChevronRight size={15} />{project.historyOnly ? <FolderOpen size={16} /> : <FolderGit2 size={16} />}
+        <ChevronRight size={15} />{project.standalone ? <MessageSquare size={16} /> : project.historyOnly ? <FolderOpen size={16} /> : <FolderGit2 size={16} />}
         <span className="project-name"><strong>{project.name}</strong>
           {isHistoryFolder(project) && <small>{project.path}</small>}
         </span>
         <span className="nav-count" title={`${active.length} sessions`}>{active.length}</span>
-      </button>
+      </button>{!project.standalone && <button className="icon-button trash-action" type="button" title="Move project to Trash" aria-label={`Move project ${project.name} to Trash`}
+        onClick={() => setTrashTarget({ kind: 'project', id: project.id, title: project.name })}><Trash2 size={15} /></button>}</div>
       {isOpen && <div className="project-children" id={'sessions-' + project.id}>
         {active.length ? active.map(sessionRow) : <p className="muted project-empty">No open sessions</p>}
         {bulk > 0 && <button className="text-button archive-finished" type="button" disabled={archiving === project.id}
@@ -180,18 +200,33 @@ function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, re
   }
 
   return <div className="project-sessions">
-    {searchable && <input className="session-search" type="search" aria-label="Find a chat" placeholder="Find a chat or project"
-      value={search} onChange={event => setSearch(event.target.value)} />}
+    {filters && setFilters && <div className="project-controls">
+      <input className="session-search" type="search" aria-label="Search projects and chats" placeholder="Search projects and chats"
+        value={search} onChange={event => setSearch(event.target.value)} />
+      <div className="project-filters">
+        <label>Sort by<select value={sort} onChange={event => setFilters({ ...filters, sort: event.target.value as ProjectFilters['sort'] })}>
+          <option value="name">Name A–Z</option><option value="reverse">Name Z–A</option>
+          <option value="recent">Recent activity</option><option value="count">Most chats</option>
+        </select></label>
+        <label>Folders<select value={folders} onChange={event => setFilters({ ...filters, folders: event.target.value as ProjectFilters['folders'] })}>
+          <option value="all">All folders</option><option value="git">Git repos</option><option value="history">Chat folders</option>
+        </select></label>
+        <label>Agent<select value={agent} onChange={event => setFilters({ ...filters, agent: event.target.value as ProjectFilters['agent'] })}>
+          <option value="all">All agents</option>{agents.map(agent => <option key={agent} value={agent}>{names[agent]}</option>)}
+        </select></label>
+      </div>
+    </div>}
     {error && <p className="error" role="alert">{error}</p>}
     {loading && <p className="muted project-empty" role="status">Looking for local chats…</p>}
-    {query && !visibleGroups.length && <p className="muted project-empty">No matching chats or projects.</p>}
+    {!visibleGroups.length && <p className="muted project-empty">No matching chats or projects.</p>}
     {projectGroups.map((group, index) => groupRow(group, index === 0 && !selectedProject))}
     {!!historyGroups.length && <details className="other-chat-history"
-      open={query || historyGroups.some(group => group.project.id === selectedProject) ? true : undefined}>
+      open={query || folders === 'history' || agent !== 'all' || historyGroups.some(group => group.project.id === selectedProject) ? true : undefined}>
       <summary><FolderOpen size={16} /> Other chat history</summary>
       <div className="other-chat-folders">{historyGroups.map(group => groupRow(group))}</div>
     </details>}
     {renameRun && <RenameSessionDialog run={renameRun} refresh={refresh} close={() => setRenameRun(undefined)} />}
+    {trashTarget && <MoveToTrashDialog target={trashTarget} close={() => setTrashTarget(undefined)} moved={onTrash} refresh={refresh} />}
   </div>;
 }
 
@@ -376,6 +411,62 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
       {children}
     </section>
   </dialog>;
+}
+
+function MoveToTrashDialog({ target, close, moved, refresh }: {
+  target: TrashTarget; close: () => void; moved: (target: TrashTarget) => void; refresh: () => Promise<void>;
+}) {
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('/trash', { kind: target.kind, id: target.id });
+      moved(target);
+      await refresh();
+      close();
+    } catch (error) { setError((error as Error).message); }
+    finally { setBusy(false); }
+  }
+  return <Modal title={`Move ${target.kind} to Trash?`} onClose={() => { if (!busy) close(); }}>
+    <form className="modal-form" onSubmit={submit}>
+      <strong>{target.title}</strong>
+      <p className="muted">{target.kind === 'project'
+        ? 'This project and its chats will be hidden from the dashboard. Your repository and original agent history stay on your Mac.'
+        : 'This chat will be hidden from the dashboard. You can restore it from Trash.'}</p>
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="modal-actions">
+        <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
+        <button className="primary" disabled={busy}>{busy ? 'Moving…' : 'Move to Trash'}</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
+function TrashView({ items, refresh }: { items: TrashItem[]; refresh: () => Promise<void> }) {
+  const [pending, setPending] = useState<string>();
+  const [error, setError] = useState('');
+  async function restore(item: TrashItem) {
+    setPending(item.kind + ':' + item.id);
+    setError('');
+    try {
+      await api('/trash/restore', { kind: item.kind, id: item.id });
+      await refresh();
+    } catch (error) { setError((error as Error).message); }
+    finally { setPending(undefined); }
+  }
+  return <section className="panel" aria-label="Trash">
+    {error && <p className="error" role="alert">{error}</p>}
+    {!items.length && <div className="empty"><span className="empty-icon"><Trash2 size={22} /></span><strong>Trash is empty</strong></div>}
+    {items.map(item => <div className="resource-row" key={item.kind + ':' + item.id}>
+      {item.kind === 'project' ? <FolderGit2 size={20} /> : <Activity size={20} />}
+      <div><strong>{item.title}</strong><small>{item.detail}</small></div>
+      <button className="secondary" type="button" aria-label={`Restore ${item.title}`} disabled={!!pending}
+        onClick={() => void restore(item)}><ArchiveRestore size={15} /> {pending === item.kind + ':' + item.id ? 'Restoring…' : 'Restore'}</button>
+    </div>)}
+  </section>;
 }
 
 function RenameSessionDialog({ run, close, refresh }: { run: ProjectSession; close: () => void; refresh: () => Promise<void> }) {
@@ -680,8 +771,9 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   </div>;
 }
 
-function RunDetail({ run, revision, tab, setTab, refresh }: {
-  run: Run; revision: number; tab: ActivityTab; setTab: (tab: ActivityTab) => void; refresh: () => Promise<void>;
+function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName }: {
+  run: Run; revision: number; tab: ActivityTab; setTab?: (tab: ActivityTab) => void; refresh: () => Promise<void>;
+  attach?: () => void; repositoryName?: string;
 }) {
   const [entries, setEntries] = useState<Log[]>([]);
   const [diff, setDiff] = useState<Diff>();
@@ -722,6 +814,11 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     if (tab === 'diff') void loadDiff();
   }, [tab]);
   useEffect(() => {
+    if ((run.base !== null && !run.chatCwd) || run.status !== 'running') return;
+    const timer = window.setInterval(() => void refresh(), 900);
+    return () => clearInterval(timer);
+  }, [run.id, run.base, run.chatCwd, run.status]);
+  useEffect(() => {
     if (timeline.current && followLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [entries, tab]);
 
@@ -736,6 +833,8 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     finally { setBusy(false); }
   }
 
+  const standalone = run.base === null;
+  const conversational = standalone || !!run.chatCwd;
   const grouped: Log[] = [];
   for (const entry of entries) {
     const last = grouped.at(-1);
@@ -747,13 +846,16 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     <div className="task-bar">
       <strong title={run.title}><i className={`run-diamond ${run.status}`} />{run.title}</strong>
       <button type="button" className="icon-button rename-session" title="Rename session" aria-label="Rename session" onClick={() => setRenaming(true)}><Pencil size={14} /></button>
-      <div className="tabs" aria-label="Run view">
-        <button type="button" aria-pressed={tab === 'activity'} onClick={() => setTab('activity')}><Activity size={15} /> Activity</button>
-        <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab('diff')}><GitPullRequest size={15} /> Diff</button>
-      </div>
+      {standalone && attach && !run.archivedAt && <button type="button" className="secondary attach-repo"
+        disabled={run.status === 'running'} onClick={attach}><FolderGit2 size={15} /> Attach repo</button>}
+      {!standalone && <div className="tabs" aria-label="Run view">
+        <button type="button" aria-pressed={tab === 'activity'} onClick={() => setTab?.('activity')}><Activity size={15} /> {conversational ? 'Chat' : 'Activity'}</button>
+        <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab?.('diff')}><GitPullRequest size={15} /> Diff</button>
+      </div>}
     </div>
+    {run.chatCwd && <p className="attached-repo muted" title={run.worktree}><FolderGit2 size={14} /> {repositoryName ?? 'Attached repository'}</p>}
     {renaming && <RenameSessionDialog run={run} refresh={refresh} close={() => setRenaming(false)} />}
-    {tab === 'activity' ? <div className="timeline" ref={timeline} aria-label="Run activity" tabIndex={0}
+    {standalone || tab === 'activity' ? <div className="timeline" ref={timeline} aria-label={conversational ? 'Conversation' : 'Run activity'} tabIndex={0}
       onScroll={event => {
         const node = event.currentTarget;
         followLatest.current = node.scrollHeight - node.scrollTop - node.clientHeight < 54;
@@ -781,7 +883,7 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
         <label className="sr-only" htmlFor="followup">Send a follow-up</label>
         <div className="composer-controls">
           <textarea id="followup" value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
-            placeholder={run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
+            placeholder={conversational ? `Message ${names[run.agent]}…` : run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
             onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) event.currentTarget.form?.requestSubmit(); }} />
           <button className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
           {run.status === 'running' && <button type="button" className="secondary stop-button" disabled={busy} onClick={() => void act('stop')} aria-label="Stop run"><Square size={13} /> Stop</button>}
@@ -802,6 +904,7 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
 function App() {
   const [data, setData] = useState<State>();
   const [page, setPage] = useState<Page>('overview');
+  const [projectFilters, setProjectFilters] = useState(defaultFilters);
   const [selection, setSelection] = useState<Selection>();
   const [dialog, setDialog] = useState<Dialog>();
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
@@ -836,6 +939,7 @@ function App() {
 
   const attention = data?.runs.filter(needsAttention) ?? [];
   const selected = data?.runs.find(run => run.id === selection?.runId);
+  const conversationRun = selected && (selected.base === null || selected.chatCwd) ? selected : undefined;
   const selectedNative = data?.nativeSessions?.find(session => session.id === selection?.runId);
   const nativeReviews = data?.nativeReviews ?? [];
   const reviewsForChat = selectedNative ? nativeReviews.filter(review => review.sessionId === selectedNative.id) : [];
@@ -854,6 +958,10 @@ function App() {
   const readyForReview = inboxEntries.find(entry => entry.kind === 'native' || entry.run.status === 'review');
 
   function go(next: Page) { setPage(next); setError(''); }
+  function onTrash(target: TrashTarget) {
+    if ((target.kind === 'chat' && selection?.runId === target.id) ||
+        (target.kind === 'project' && (selected ?? selectedNative)?.projectId === target.id)) setSelection(undefined);
+  }
   function showActivity(next: Selection) {
     setPage('overview');
     setSelection(next);
@@ -862,6 +970,14 @@ function App() {
     }
   }
   function openRun(run: ProjectSession, tab: ActivityTab = 'activity') {
+    if (!isNativeSession(run) && (run.base === null || run.chatCwd)) {
+      go('runs');
+      setSelection({ agent: run.agent, runId: run.id, tab: run.base === null ? 'activity' : tab });
+      if (window.matchMedia('(max-width: 790px)').matches) {
+        requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'start' }));
+      }
+      return;
+    }
     if (isNativeSession(run) && page === 'projects') {
       setSelection({ agent: run.agent, runId: run.id, tab });
       if (window.matchMedia('(max-width: 790px)').matches) {
@@ -883,9 +999,9 @@ function App() {
     }
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
-  function newRun(agent?: Agent) {
-    setChosenAgent(agent ?? agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
-    showDialog('run');
+  function newSession(mode: 'run' | 'chat') {
+    setChosenAgent(agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
+    showDialog(mode);
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -902,8 +1018,16 @@ function App() {
         await api('/mcps', { name: form.get('name'), url: form.get('url'), tokenEnv: form.get('tokenEnv') });
         await refresh();
         setDialog(undefined);
+      } else if (dialog === 'attach') {
+        if (!conversationRun || conversationRun.base !== null) throw new Error('Open a standalone chat to attach a repository.');
+        await api<Run>('/runs/' + conversationRun.id + '/repository', { repositoryPath: form.get('path') });
+        await refresh();
+        setDialog(undefined);
       } else {
-        const run = await api<Run>('/runs', { agent: chosenAgent, repositoryPath: form.get('path'), task: form.get('task'), mcpIds: form.getAll('mcps') });
+        const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
+          agent: chosenAgent, ...(dialog === 'run' ? { repositoryPath: form.get('path') } : {}),
+          task: form.get('task'), mcpIds: form.getAll('mcps'),
+        });
         await refresh();
         setDialog(undefined);
         openRun(run);
@@ -925,7 +1049,10 @@ function App() {
         className={page === id ? 'current' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
         <Icon size={18} /><span>{label}</span>{id === 'inbox' && inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}
       </button>)}</nav>
-      <button className="primary new-run" disabled={!data} onClick={() => newRun()}><Plus size={19} /> New run</button>
+      <div className="new-session-actions">
+        <button className="secondary new-chat" disabled={!data} onClick={() => newSession('chat')}><MessageSquare size={17} /> New chat</button>
+        <button className="primary new-run" disabled={!data} onClick={() => newSession('run')}><Plus size={19} /> New run</button>
+      </div>
     </header>
     <main className={page === 'overview' ? 'main-overview' : 'main-subpage'}>
       <div className={page === 'overview' ? 'content overview-content' : 'content subpage-content'}>
@@ -937,7 +1064,7 @@ function App() {
                 <div className="panel-head"><div><FolderGit2 size={19} /><h2>Projects</h2></div>
                   <button className="icon-button" aria-label="Add project" title="Add project" onClick={() => showDialog('project')}><Plus size={17} /></button>
                 </div>
-                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot}
+                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} onTrash={onTrash}
                   selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />
               </section>
 
@@ -945,7 +1072,7 @@ function App() {
                 <div className="panel-head activity-head">
                   <div>{selection ? <AgentIcon agent={selection.agent} small /> : <Activity size={19} />}
                     <h2>{selection ? names[selection.agent] : 'Activity'}</h2>
-                    {selected && <StatusChip status={selected.status} />}
+                    {selected && <StatusChip status={selected.status} label={runStatusLabel(selected)} />}
                   </div>
                   {selection && <button className="icon-button" aria-label="Close agent activity" onClick={() => setSelection(undefined)}><X size={19} /></button>}
                 </div>
@@ -983,16 +1110,32 @@ function App() {
               </section>}
             </div>
           </> : data && page === 'runs' ? <>
-            <div className="page-heading"><div><h1>Sessions</h1><p>Open and archived sessions by repository.</p></div></div>
-            <section className="panel"><ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} selected={selected ?? selectedNative}
-              open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} /></section>
+            <div className="page-heading"><div><h1>Sessions</h1><p>Standalone chats and sessions by project.</p></div>
+              <button className="secondary" onClick={() => go('trash')}><Trash2 size={16} /> Trash</button></div>
+            <div className={conversationRun ? 'project-review-grid' : undefined}>
+              <section className="panel project-panel"><ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot}
+                selected={selected ?? selectedNative} onTrash={onTrash} filters={projectFilters} setFilters={setProjectFilters}
+                open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} /></section>
+              {conversationRun && selection && <section className="panel activity-panel" ref={activityBox} aria-label={conversationRun.base === null ? 'Standalone chat' : 'Repository chat'}>
+                <div className="panel-head"><div><AgentIcon agent={conversationRun.agent} small /><h2>{names[conversationRun.agent]}</h2>
+                  <StatusChip status={conversationRun.status} label={runStatusLabel(conversationRun)} /></div>
+                  <button className="icon-button" aria-label="Close chat" onClick={() => setSelection(undefined)}><X size={19} /></button></div>
+                <RunDetail key={conversationRun.id} run={conversationRun} revision={revision} tab={selection.tab} refresh={refresh}
+                  setTab={tab => setSelection({ ...selection, tab })} attach={() => showDialog('attach')}
+                  repositoryName={data.projects.find(project => project.id === conversationRun.projectId)?.name} />
+              </section>}
+            </div>
           </> : data && page === 'projects' ? <>
             <div className="page-heading"><div><h1>Projects</h1><p>Browse agent chats by repository or working folder.</p></div>
-              <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>
+              <div className="project-actions">
+                <button className="secondary" onClick={() => go('trash')}><Trash2 size={16} /> Trash</button>
+                <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button>
+              </div></div>
             <div className="project-review-grid">
               <section className="panel project-panel" aria-label="Project chats">
                 <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} selected={selected ?? selectedNative}
-                  open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} searchable />
+                  open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} filters={projectFilters}
+                  setFilters={setProjectFilters} onTrash={onTrash} />
               </section>
               <section className="panel activity-panel" ref={activityBox} aria-label="Chat history">
                 {selectedNative ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} reviews={reviewsForChat} refresh={refresh}
@@ -1001,6 +1144,10 @@ function App() {
                     <strong>Select a chat</strong><p>Expand a project to review its sessions.</p></div>}
               </section>
             </div>
+          </> : data && page === 'trash' ? <>
+            <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
+              <button className="secondary" onClick={() => go('projects')}><FolderGit2 size={16} /> Back to Projects</button></div>
+            <TrashView items={data.trash ?? []} refresh={refresh} />
           </> : data && page === 'connections' ? <>
             <div className="page-heading"><div><h1>MCP connections</h1><p>Add remote MCP servers once and choose which ones each run can use.</p></div>
               <button className="secondary" onClick={() => showDialog('mcp')}><Plus size={17} /> Add connection</button></div>
@@ -1016,13 +1163,17 @@ function App() {
       </div>
     </main>
 
-    {dialog && data && <Modal title={dialog === 'run' ? 'Start a run' : dialog === 'project' ? 'Add a project' : 'Add an MCP connection'}
+    {dialog && data && <Modal title={dialog === 'run' ? 'Start a run' : dialog === 'chat' ? 'New chat' : dialog === 'attach'
+      ? 'Attach a repository' : dialog === 'project' ? 'Add a project' : 'Add an MCP connection'}
       onClose={() => { if (!busy) { setDialog(undefined); setError(''); } }}>
       <form key={dialog} className="modal-form" onSubmit={submit}>
         {dialog === 'project' ? <>
           <RepositoryPathField />
           <label>Display name <span className="muted">(optional)</span><input name="name" placeholder="My project" maxLength={80} /></label>
           <p className="form-note"><FolderGit2 size={16} /> Runs start from the current commit in a separate worktree.</p>
+        </> : dialog === 'attach' ? <>
+          <RunRepositoryField projects={data.projects} />
+          <p className="form-note"><FolderGit2 size={16} /> The chat keeps its history and uses a separate worktree for repository changes.</p>
         </> : dialog === 'mcp' ? <>
           <label>Connection name<input name="name" placeholder="jira" pattern="[a-zA-Z0-9][a-zA-Z0-9_\x2D]{0,63}" required autoFocus /></label>
           <label>Streamable HTTP URL<input name="url" type="url" placeholder="https://example.com/mcp" required /></label>
@@ -1032,17 +1183,19 @@ function App() {
           <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
           <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
-          <RunRepositoryField projects={data.projects} />
-          <label>Task<textarea name="task" rows={4} maxLength={16000} placeholder="Describe what the agent should do…" required autoFocus /></label>
+          {dialog === 'run' && <RunRepositoryField projects={data.projects} />}
+          <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
+            placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus /></label>
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
             <p className="form-note"><Terminal size={16} /> {data.providers[chosenAgent].installed ? <>Sign in with <code>{listings[chosenAgent].command}</code> and refresh agent status.</> : <>{listings[chosenAgent].setup}, then refresh agent status.</>}</p>}
         </>}
         {error && <p className="error" role="alert">{error}</p>}
         <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={() => { setDialog(undefined); setError(''); }}>Cancel</button>
-          <button className="primary" type="submit" disabled={busy || (dialog === 'run' && (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
-            {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : <Plus size={17} />}
-            {dialog === 'run' ? 'Start run' : 'Add'}
+          <button className="primary" type="submit" disabled={busy || ((dialog === 'run' || dialog === 'chat') &&
+            (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
+            {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : dialog === 'chat' ? <Send size={16} /> : <Plus size={17} />}
+            {dialog === 'run' ? 'Start run' : dialog === 'chat' ? 'Send' : dialog === 'attach' ? 'Attach repo' : 'Add'}
           </button></div>
       </form>
     </Modal>}

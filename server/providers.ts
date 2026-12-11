@@ -2,7 +2,7 @@ import { execFile } from 'node:child_process';
 import { constants } from 'node:fs';
 import { access, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
-import { delimiter, join } from 'node:path';
+import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
 import type { Agent, Log, Run } from '../src/types.ts';
@@ -73,6 +73,7 @@ export function nativeClaudeResume(sessionId: string) {
 
 export function invocation(run: Run, prompt: string) {
   const env = signedInEnv();
+  if (run.base === null || run.chatCwd) env.GIT_CEILING_DIRECTORIES = dirname(run.chatCwd ?? run.worktree);
   const missing = run.mcps.find(server => server.tokenEnv && !env[server.tokenEnv]);
   if (missing) throw new Error('Set ' + missing.tokenEnv + ' in the runner environment before using ' + missing.name + '.');
   if (run.agent === 'claude') {
@@ -93,6 +94,7 @@ export function invocation(run: Run, prompt: string) {
       if (server.tokenEnv) args.push('-c', `mcp_servers.${server.name}.bearer_token_env_var=${JSON.stringify(server.tokenEnv)}`);
     }
     if (run.sessionId) args.push('resume', run.sessionId);
+    if (run.base === null || run.chatCwd) args.push('--skip-git-repo-check');
     args.push('--', prompt);
     return { args, env };
   }

@@ -80,7 +80,7 @@ export function runGemini(
       complete();
     } else if (message.id === 1) {
       send({ id: 2, method: run.sessionId ? 'session/load' : 'session/new',
-        params: { cwd: run.worktree, mcpServers, ...(run.sessionId ? { sessionId: run.sessionId } : {}) } });
+        params: { cwd: run.chatCwd ?? run.worktree, mcpServers, ...(run.sessionId ? { sessionId: run.sessionId } : {}) } });
     } else if (message.id === 2) {
       const sessionId = message.result?.sessionId ?? run.sessionId;
       if (!sessionId) {

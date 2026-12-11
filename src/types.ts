@@ -5,11 +5,12 @@ export const agents = ['claude', 'codex', 'gemini'] as const;
 export type Agent = typeof agents[number];
 export const names: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 export type Status = 'running' | 'waiting' | 'review' | 'failed' | 'stopped' | 'reviewed';
-export type Project = { id: string; name: string; path: string; historyOnly?: boolean };
+export type Project = { id: string; name: string; path: string; historyOnly?: boolean; standalone?: boolean };
 export type Mcp = { id: string; name: string; url: string; tokenEnv: string };
 export type Run = {
   id: string; projectId: string; agent: Agent; title: string; task: string;
-  status: Status; updated: number; created: number; base: string; worktree: string;
+  status: Status; updated: number; created: number; base: string | null; worktree: string;
+  chatCwd?: string;
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
   sessionId: string | null; mcps: Mcp[]; queued: string | null;
 };
@@ -29,12 +30,14 @@ export type NativeLiveTurn = {
 };
 export type ProjectSession = Run | NativeSession;
 export const isNativeSession = (session: ProjectSession): session is NativeSession => 'source' in session;
+export type TrashItem = { kind: 'project' | 'chat'; id: string; title: string; detail: string; at: number };
 
 export type State = {
   projects: Project[]; mcps: Mcp[]; runs: Run[]; nativeSessions: NativeSession[]; nativeSessionsLoading?: boolean;
   workspaceRoot: string;
   nativeTurns?: Record<string, NativeTurn>;
   nativeReviews: NativeReview[];
+  trash: TrashItem[];
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };

@@ -3,15 +3,15 @@ import fastifyStatic from '@fastify/static';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
 import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, stat, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
-import { tmpdir } from 'node:os';
+import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, defaultRepositoryPath, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State, type TrashItem } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
@@ -23,6 +23,8 @@ import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, e
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const data = resolve(process.env.VILLAGE_DATA_DIR ?? join(root, '.local'));
+const chatRoot = process.env.VILLAGE_DATA_DIR ? join(data, 'chats')
+  : join(homedir(), process.platform === 'darwin' ? 'Library/Application Support' : '.local/share', 'Agent Dashboard', 'Chats');
 const port = Number(process.env.VILLAGE_PORT ?? 4317);
 const codeFolder = resolve(expandHome(defaultRepositoryPath));
 const workspaceRoot = await realpath(codeFolder).catch(() => codeFolder);
@@ -42,6 +44,10 @@ db.exec(`
     session TEXT NOT NULL, turn TEXT NOT NULL, at INTEGER NOT NULL, value TEXT NOT NULL,
     files INTEGER NOT NULL DEFAULT 0, reviewed_at INTEGER,
     PRIMARY KEY(session, turn)
+  );
+  CREATE TABLE IF NOT EXISTS dashboard_trash (
+    kind TEXT NOT NULL, id TEXT NOT NULL, title TEXT NOT NULL, detail TEXT NOT NULL, at INTEGER NOT NULL,
+    PRIMARY KEY(kind, id)
   );
 `);
 const diffColumns = new Set(db.prepare('PRAGMA table_info(native_diffs)').all().map(column => column.name));
@@ -66,19 +72,23 @@ if (!diffColumns.has('files')) {
 const nativeReviewFields = 'turn AS id, session AS sessionId, at, files, reviewed_at AS reviewedAt';
 const listNativeReviews = () => db.prepare(`SELECT ${nativeReviewFields} FROM native_diffs WHERE files > 0 ORDER BY at DESC`).all() as NativeReview[];
 
-type SavedProject = Omit<Project, 'historyOnly'>;
+type SavedProject = Omit<Project, 'historyOnly' | 'standalone'>;
 const listProjects = () => db.prepare('SELECT * FROM projects ORDER BY name').all() as SavedProject[];
 const listMcps = () => db.prepare('SELECT * FROM mcps ORDER BY name').all() as Mcp[];
 const listRuns = () => (db.prepare('SELECT value FROM runs').all() as { value: string }[])
   .map(row => JSON.parse(row.value) as Run).sort((a, b) => b.updated - a.updated);
 const saveRun = (run: Run) => db.prepare('INSERT INTO runs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
   .run(run.id, JSON.stringify(run));
+const listTrash = () => db.prepare('SELECT * FROM dashboard_trash ORDER BY at DESC').all() as TrashItem[];
+const isTrashed = (kind: TrashItem['kind'], id: string) => !!db.prepare('SELECT 1 FROM dashboard_trash WHERE kind=? AND id=?').get(kind, id);
+const restoreTrash = (kind: TrashItem['kind'], id: string) => db.prepare('DELETE FROM dashboard_trash WHERE kind=? AND id=?').run(kind, id);
 const logs = db.prepare('INSERT INTO logs (run, kind, text, at) VALUES (?, ?, ?, ?)');
 const subscribers = new Set<ServerResponse>();
 let changeTimer: ReturnType<typeof setTimeout> | undefined;
 type ActiveTurn = { child: ChildProcess; interruption: 'stop' | 'redirect' | null; cancel?: (sessionId: string) => void };
 const processes = new Map<string, ActiveTurn>();
 const preparing = new Set<string>();
+const startingProjects = new Map<string, string>();
 const nativeTurns = new Map<string, NativeTurn>();
 const liveTurns = new Map<string, NativeLiveTurn>();
 let providers = {} as State['providers'];
@@ -101,6 +111,13 @@ function getRun(id: string) {
   const row = db.prepare('SELECT value FROM runs WHERE id=?').get(id) as { value: string } | undefined;
   if (!row) throw new AppError(404, 'Run not found.');
   return JSON.parse(row.value) as Run;
+}
+
+function visibleRun(id: string) {
+  const run = getRun(id);
+  const project = listProjects().find(project => project.id === run.projectId);
+  if (isTrashed('chat', id) || (project && isTrashed('project', project.path))) throw new AppError(404, 'Run not found.');
+  return run;
 }
 const titleInterval = 2500;
 let lastTitleCheck = 0;
@@ -185,9 +202,11 @@ function git(path: string, args: string[], maxBuffer = 3_000_000) {
 }
 
 async function readDiff(run: Run): Promise<Diff> {
+  const base = run.base;
+  if (base === null) throw new AppError(409, 'This chat has no Git repository.');
   const [summary, tracked, untracked] = await Promise.all([
     git(run.worktree, ['status', '--short']),
-    git(run.worktree, ['diff', '--no-ext-diff', '--no-textconv', run.base, '--']),
+    git(run.worktree, ['diff', '--no-ext-diff', '--no-textconv', base, '--']),
     git(run.worktree, ['ls-files', '--others', '--exclude-standard', '-z']),
   ]);
   const paths = untracked.stdout.split('\0').filter(Boolean);
@@ -220,14 +239,18 @@ async function runTurn(run: Run, prompt: string) {
     const titleHint = !run.titleSource
       ? ' Give this session a concise, descriptive name. Put it on a separate line as SESSION_TITLE: followed by the title, before NEEDS_INPUT if present.'
       : '';
-    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.' + titleHint;
+    const attachedRepo = run.chatCwd
+      ? '\n\nThe repository attached to this chat is checked out at ' + JSON.stringify(run.worktree) +
+        '. Use that directory for repository commands and make repository edits in that worktree.'
+      : '';
+    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.' + titleHint + attachedRepo;
     const { args, env } = invocation(run, request);
     const secrets = run.mcps.flatMap(server => {
       const token = server.tokenEnv && env[server.tokenEnv];
       return token ? [token, JSON.stringify(token).slice(1, -1)] : [];
     });
     const redact = (text: string) => secrets.reduce((value, secret) => value.replaceAll(secret, '[redacted]'), text);
-    const child = spawn(executable, args, { cwd: run.worktree, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const child = spawn(executable, args, { cwd: run.chatCwd ?? run.worktree, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
     const active: ActiveTurn = { child, interruption: null };
     processes.set(run.id, active);
     preparing.delete(run.id);
@@ -244,6 +267,12 @@ async function runTurn(run: Run, prompt: string) {
       buffer = '';
     };
     function receive(event: AgentEvent) {
+      if (run.chatCwd && event.sessionId && run.sessionId && event.sessionId !== run.sessionId) {
+        failed = true;
+        log(run, 'system', 'The agent did not resume the original chat.');
+        terminate(child, 'SIGTERM');
+        return;
+      }
       if (event.sessionId && !run.sessionId) {
         run.sessionId = event.sessionId;
         const latest = getRun(run.id);
@@ -294,7 +323,8 @@ async function runTurn(run: Run, prompt: string) {
       processes.delete(run.id);
       const latest = getRun(run.id);
       latest.status = active.interruption ? 'stopped' : attention ? 'waiting'
-        : failed || (!protocolCompleted && (code !== 0 || signal || run.agent === 'gemini')) ? 'failed' : /\bNEEDS_INPUT\s*:/i.test(ending) ? 'waiting' : 'review';
+        : failed || (!protocolCompleted && (code !== 0 || signal || run.agent === 'gemini')) ? 'failed'
+          : /\bNEEDS_INPUT\s*:/i.test(ending) ? 'waiting' : latest.base === null ? 'reviewed' : 'review';
       const suggested = ending.match(/^SESSION_TITLE:[ \t]*(.+)$/mi)?.[1]?.trim().slice(0, 100);
       if (suggested && !latest.titleSource && latest.status !== 'failed') {
         latest.title = redact(suggested);
@@ -345,12 +375,53 @@ app.setErrorHandler((error, _req, reply) => {
   return reply.code(status).send({ error: status === 500 ? 'The runner could not complete this request.' : detail.message });
 });
 
+function dashboardCatalog(runs = listRuns(), trash = listTrash()) {
+  const catalog = mergeNativeCatalog(nativeCatalog, listProjects(), runs);
+  const trashedProjects = new Set(trash.filter(item => item.kind === 'project').map(item => item.id));
+  const trashedChats = new Set(trash.filter(item => item.kind === 'chat').map(item => item.id));
+  const projects: Project[] = catalog.projects.filter(project => !trashedProjects.has(project.path))
+    .map(project => project.path === chatRoot ? { ...project, historyOnly: true, standalone: true } : project);
+  const projectIds = new Set(projects.map(project => project.id));
+  const visible = (session: { id: string; projectId: string }) => projectIds.has(session.projectId) && !trashedChats.has(session.id);
+  return { projects, runs: runs.filter(visible), nativeSessions: catalog.nativeSessions.filter(visible) };
+}
+
 app.get('/api/state', () => {
   const runs = listRuns();
   syncNativeTitles(runs);
   void syncNativeCatalog();
-  return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), workspaceRoot, mcps: listMcps(), runs, providers,
+  const trash = listTrash();
+  return { ...dashboardCatalog(runs, trash), trash, workspaceRoot, mcps: listMcps(), providers,
     nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns), nativeReviews: listNativeReviews() };
+});
+
+const trashTarget = z.object({ kind: z.enum(['project', 'chat']), id: z.string().min(1).max(4096) });
+app.post('/api/trash', req => {
+  const { kind, id } = trashTarget.parse(req.body);
+  const { projects, runs, nativeSessions } = dashboardCatalog();
+  const chats = [...runs, ...nativeSessions];
+  const project = kind === 'project' ? projects.find(project => project.id === id) : undefined;
+  const chat = kind === 'chat' ? chats.find(chat => chat.id === id) : undefined;
+  if (!project && !chat) throw new AppError(404, kind === 'project' ? 'Project not found.' : 'Chat not found.');
+  if (project?.standalone) throw new AppError(409, 'Move individual chats to Trash from this folder.');
+  const active = (id: string) => preparing.has(id) || processes.has(id) || renaming.has(id) || nativeTurns.get(id)?.status === 'running';
+  if ((project && ([...startingProjects.values()].includes(project.path) ||
+      chats.some(chat => chat.projectId === project.id && active(chat.id)))) || (chat && active(chat.id))) {
+    throw new AppError(409, 'Wait for the active chat to finish or stop it before moving this to Trash.');
+  }
+  const title = project?.name ?? chat!.title;
+  const detail = project?.path ?? `${names[chat!.agent]} · ${projects.find(project => project.id === chat!.projectId)?.name ?? 'Project'}`;
+  db.prepare('INSERT INTO dashboard_trash VALUES (?, ?, ?, ?, ?) ON CONFLICT(kind, id) DO NOTHING')
+    .run(kind, project?.path ?? id, title, detail, Date.now());
+  changed();
+  return { ok: true };
+});
+
+app.post('/api/trash/restore', req => {
+  const { kind, id } = trashTarget.parse(req.body);
+  restoreTrash(kind, id);
+  changed();
+  return { ok: true };
 });
 app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });
 app.get('/api/events', (req, reply) => {
@@ -372,7 +443,11 @@ app.get('/api/project-folders', req => {
   return completeProjectFolders(path);
 });
 
-app.get('/api/repositories', () => discoverRepositories());
+app.get('/api/repositories', async () => {
+  const repositories = await discoverRepositories();
+  const trashed = new Set(listTrash().filter(item => item.kind === 'project').map(item => item.id));
+  return repositories.filter(repository => !trashed.has(repository.path));
+});
 
 let choosingFolder = false;
 app.post('/api/project-folders/choose', async (_req, reply) => {
@@ -428,6 +503,7 @@ app.post('/api/projects', async (req, reply) => {
   const input = z.object({ path: z.string().trim().min(1).max(4096), name: z.string().trim().max(80).optional() }).parse(req.body);
   const { path } = await resolveRepository(input.path);
   const project = registerProject(path, input.name);
+  restoreTrash('project', path);
   changed();
   return reply.code(201).send(project);
 });
@@ -455,14 +531,17 @@ app.delete('/api/mcps/:id', async req => {
   return { ok: true };
 });
 
-app.post('/api/runs', async (req, reply) => {
-  const input = z.object({
-    projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
-    agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]),
-  }).refine(value => Boolean(value.projectId) !== Boolean(value.repositoryPath), 'Choose a Git repository for this run.').parse(req.body);
+const sessionInput = z.object({
+  agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]),
+});
+const repositoryInput = sessionInput.extend({
+  projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
+}).refine(value => Boolean(value.projectId) !== Boolean(value.repositoryPath), 'Choose a Git repository for this run.');
+
+async function startSession(input: z.infer<typeof sessionInput>, repository?: { projectId?: string; repositoryPath?: string }) {
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
-  const savedProject = input.projectId ? listProjects().find(candidate => candidate.id === input.projectId) : undefined;
-  if (input.projectId && !savedProject) throw new AppError(404, 'Project not found.');
+  const savedProject = repository?.projectId ? listProjects().find(candidate => candidate.id === repository.projectId) : undefined;
+  if (repository?.projectId && !savedProject) throw new AppError(404, 'Project not found.');
   const mcps = listMcps().filter(server => input.mcpIds.includes(server.id));
   if (mcps.length !== new Set(input.mcpIds).size) throw new AppError(400, 'An MCP connection was removed. Reselect the connections.');
   const unsigned = providers[input.agent]?.auth === 'sign-in-required';
@@ -471,31 +550,88 @@ app.post('/api/runs', async (req, reply) => {
   const id = randomUUID();
   preparing.add(id);
   try {
-    const { path, base } = await resolveRepository(savedProject?.path ?? input.repositoryPath!);
-    const directory = join(data, 'runs', id);
-    await mkdir(directory, { recursive: true, mode: 0o700 });
-    const worktree = join(directory, 'worktree');
-    await git(path, ['worktree', 'add', '--detach', worktree, base]);
-    const project = savedProject ?? registerProject(path);
+    let project: SavedProject;
+    let worktree: string;
+    let base: string | null = null;
+    if (repository) {
+      const gitRepo = await resolveRepository(savedProject?.path ?? repository.repositoryPath!);
+      if (isTrashed('project', gitRepo.path)) throw new AppError(409, 'Restore this project from Trash before starting a run.');
+      startingProjects.set(id, gitRepo.path);
+      const directory = join(data, 'runs', id);
+      await mkdir(directory, { recursive: true, mode: 0o700 });
+      worktree = join(directory, 'worktree');
+      base = gitRepo.base;
+      await git(gitRepo.path, ['worktree', 'add', '--detach', worktree, base]);
+      project = savedProject ?? registerProject(gitRepo.path);
+    } else {
+      worktree = join(chatRoot, id);
+      await mkdir(worktree, { recursive: true, mode: 0o700 });
+      project = registerProject(chatRoot, 'Standalone chats');
+    }
     const run: Run = {
       id, projectId: project.id, agent: input.agent, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
       status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
     };
     saveRun(run);
     void runTurn(run, input.task);
-    return reply.code(201).send(run);
+    return run;
   } catch (error) {
     preparing.delete(id);
     throw error;
+  } finally {
+    startingProjects.delete(id);
+  }
+}
+
+app.post('/api/runs', async (req, reply) => {
+  const input = repositoryInput.parse(req.body);
+  return reply.code(201).send(await startSession(input, input));
+});
+
+app.post('/api/chats', async (req, reply) => reply.code(201).send(await startSession(sessionInput.strict().parse(req.body))));
+
+app.post('/api/runs/:id/repository', async req => {
+  const id = idSchema.parse((req.params as { id: string }).id);
+  const { repositoryPath } = z.object({ repositoryPath: z.string().trim().min(1).max(4096) }).parse(req.body);
+  const run = visibleRun(id);
+  if (run.base !== null) throw new AppError(409, 'This chat already has a repository.');
+  if (run.archivedAt) throw new AppError(409, 'Restore this chat before attaching a repository.');
+  if (run.status === 'running' || preparing.has(id)) throw new AppError(409, 'Wait for the current reply to finish before attaching a repository.');
+
+  preparing.add(id);
+  let worktree: string | undefined;
+  let path: string | undefined;
+  try {
+    const repository = await resolveRepository(repositoryPath);
+    path = repository.path;
+    if (isTrashed('project', path)) throw new AppError(409, 'Restore this project from Trash before attaching it.');
+    startingProjects.set(id, path);
+    worktree = await mkdtemp(join(run.worktree, 'repo-'));
+    await git(path, ['worktree', 'add', '--detach', worktree, repository.base]);
+    const project = registerProject(path);
+    const next = { ...getRun(id), projectId: project.id, chatCwd: run.worktree, worktree, base: repository.base };
+    update(next);
+    return next;
+  } catch (error) {
+    if (worktree && path) {
+      await git(path, ['worktree', 'remove', worktree]).catch(() => {});
+      await rmdir(worktree).catch(() => {});
+    }
+    if (error instanceof AppError) throw error;
+    throw new AppError(409, 'Could not create a worktree for this chat. Check that both folders are available.');
+  } finally {
+    preparing.delete(id);
+    startingProjects.delete(id);
   }
 });
 app.get('/api/runs/:id/logs', req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   const after = z.coerce.number().int().min(0).default(0).parse((req.query as { after?: string }).after);
   return db.prepare('SELECT id, kind, text, at FROM logs WHERE run=? AND id>? ORDER BY id LIMIT 250').all(run.id, after);
 });
 app.get('/api/runs/:id/diff', async req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
+  if (run.base === null) throw new AppError(409, 'This chat has no Git repository.');
   try { return await readDiff(run); }
   catch (error) {
     if ((error as { code?: string }).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
@@ -505,7 +641,7 @@ app.get('/api/runs/:id/diff', async req => {
   }
 });
 function getNativeSession(id: string) {
-  const { nativeSessions } = mergeNativeCatalog(nativeCatalog, listProjects(), listRuns());
+  const { nativeSessions } = dashboardCatalog();
   const session = nativeSessions.find(candidate => candidate.id === id);
   if (!session) throw new AppError(404, 'Native session not found.');
   return session;
@@ -706,7 +842,7 @@ app.patch('/api/native-sessions/:id', async req => {
 });
 
 app.patch('/api/runs/:id', async req => {
-  let run = getRun(idSchema.parse((req.params as { id: string }).id));
+  let run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   const input = z.union([
     z.strictObject({ title: z.string().trim().min(1).max(100) }),
     z.strictObject({ archived: z.boolean() }),
@@ -731,7 +867,9 @@ app.patch('/api/runs/:id', async req => {
     run.titleSource = linked ? 'native' : 'manual';
     if (revision !== undefined) run.nativeTitleRevision = revision;
   } else {
-    if (input.archived && run.status === 'running') throw new AppError(409, 'Stop the active session before archiving it.');
+    if (input.archived && (run.status === 'running' || preparing.has(run.id))) {
+      throw new AppError(409, 'Wait until the session is idle before archiving it.');
+    }
     if (input.archived && !run.archivedAt) run.archivedAt = Date.now();
     if (!input.archived) delete run.archivedAt;
   }
@@ -742,8 +880,9 @@ app.patch('/api/runs/:id', async req => {
 
 app.post('/api/projects/:id/archive-finished', async req => {
   const projectId = idSchema.parse((req.params as { id: string }).id);
-  if (!db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new AppError(404, 'Project not found.');
-  const finished = listRuns().filter(run => run.projectId === projectId && canBulkArchive(run));
+  const { projects, runs } = dashboardCatalog();
+  if (!projects.some(project => project.id === projectId)) throw new AppError(404, 'Project not found.');
+  const finished = runs.filter(run => run.projectId === projectId && canBulkArchive(run) && !preparing.has(run.id));
   const archivedAt = Date.now();
   db.exec('BEGIN');
   try {
@@ -758,9 +897,10 @@ app.post('/api/projects/:id/archive-finished', async req => {
 });
 
 app.post('/api/runs/:id/follow-up', async req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
   if (run.archivedAt) throw new AppError(409, 'Restore this session before continuing it.');
+  if (preparing.has(run.id) && run.status !== 'running') throw new AppError(409, 'Wait for the repository attachment to finish.');
   if (run.status === 'running') {
     run.queued = prompt;
     update(run);
@@ -773,7 +913,7 @@ app.post('/api/runs/:id/follow-up', async req => {
   return { ok: true };
 });
 app.post('/api/runs/:id/stop', async req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   const active = processes.get(run.id);
   if (!active) throw new AppError(409, 'This run is no longer active.');
   active.interruption = 'stop';
@@ -787,7 +927,7 @@ app.post('/api/runs/:id/stop', async req => {
   return { ok: true };
 });
 app.post('/api/runs/:id/redirect', async req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
   const active = processes.get(run.id);
   if (!active || !run.sessionId || active.interruption) throw new AppError(409, 'Wait until the agent opens a session before interrupting.');
@@ -802,7 +942,7 @@ app.post('/api/runs/:id/redirect', async req => {
   return { ok: true };
 });
 app.post('/api/runs/:id/review', async req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   if (run.status === 'running') throw new AppError(409, 'Wait for the run to finish before marking it reviewed.');
   run.status = 'reviewed';
   update(run);
