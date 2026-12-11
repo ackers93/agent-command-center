@@ -7,7 +7,7 @@ import {
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeLiveTurn, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -387,10 +387,53 @@ function RenameSessionDialog({ run, close, refresh }: { run: ProjectSession; clo
   </Modal>;
 }
 
+function DiffPatch({ patch }: { patch: string }) {
+  return <pre className="patch">{patch.split('\n').map((line, index) => <span key={index}
+    className={line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''}>{line || ' '}{'\n'}</span>)}</pre>;
+}
+
+function NativeDiffPanel({ path, finishedTurn }: { path: string; finishedTurn?: string }) {
+  const [selection, setSelection] = useState('');
+  const [result, setResult] = useState<NativeDiff>();
+  const [error, setError] = useState('');
+  const [loading, setLoading] = useState(true);
+  const [revision, setRevision] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError('');
+    setLoading(true);
+    void api<NativeDiff>(path + '/diff' + (selection ? '?turn=' + encodeURIComponent(selection) : ''), undefined, undefined, controller.signal)
+      .then(value => { if (!controller.signal.aborted) setResult(value); })
+      .catch(err => { if (!controller.signal.aborted) setError((err as Error).message); })
+      .finally(() => { if (!controller.signal.aborted) setLoading(false); });
+    return () => controller.abort();
+  }, [path, selection, finishedTurn, revision]);
+
+  const recorded = result?.selected === 'recorded';
+  return <div className="diff-panel native-diff" aria-busy={loading}>
+    <div className="diff-header">
+      <select aria-label="Diff source" value={selection} onChange={event => setSelection(event.target.value)}>
+        <option value="">Latest available diff</option>
+        {result?.turns.map(turn => <option key={turn.id} value={turn.id}>{new Date(turn.at).toLocaleString()}</option>)}
+        <option value="recorded">Edits saved by the agent</option>
+      </select>
+      <button className="secondary" onClick={() => setRevision(value => value + 1)}><RefreshCw size={15} /> Refresh</button>
+    </div>
+    {error ? <p role="alert" className="error">{error}</p> : loading || !result ? <p className="muted">Loading diff…</p> : <>
+      <p className="muted">{recorded ? 'Earlier chats show edits the agent saved. Some tools leave no patch in the transcript.'
+        : 'Changes in this Git worktree during the follow-up, including simultaneous edits made outside the chat.'}</p>
+      {result.diff.patch ? <DiffPatch patch={result.diff.patch} />
+        : <p className="muted">{recorded ? 'No recorded patches in this conversation.' : 'No worktree changes during this follow-up.'}</p>}
+      {result.diff.truncated && <p className="muted">This diff preview is trimmed.</p>}
+    </>}
+  </div>;
+}
+
 function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: {
   session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; refresh: () => Promise<void>;
 }) {
   const [copied, setCopied] = useState(false);
+  const [showDiff, setShowDiff] = useState(false);
   const [copyError, setCopyError] = useState('');
   const [conversation, setConversation] = useState<NativeConversation>();
   const [error, setError] = useState('');
@@ -508,12 +551,16 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
     <div className="conversation-header">
       <h3 title={session.title}>{session.title}</h3>
       <div className="conversation-actions">
+        <div className="tabs" aria-label="Chat view">
+          <button type="button" aria-pressed={!showDiff} onClick={() => setShowDiff(false)}>Chat</button>
+          <button type="button" aria-pressed={showDiff} onClick={() => setShowDiff(true)}>Diff</button>
+        </div>
         {expand && <button type="button" className="text-button" onClick={expand}>Open in Projects <ArrowRight size={14} /></button>}
-        <button type="button" className="icon-button" title="Refresh conversation" aria-label="Refresh conversation"
-          disabled={loading || running} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button>
+        {!showDiff && <button type="button" className="icon-button" title="Refresh conversation" aria-label="Refresh conversation"
+          disabled={loading || running} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button>}
       </div>
     </div>
-    <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}
+    {showDiff ? <NativeDiffPanel path={nativePath} finishedTurn={finishedTurn} /> : <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}
       onScroll={event => {
         const view = event.currentTarget;
         followLive.current = view.scrollHeight - view.scrollTop - view.clientHeight < 54;
@@ -530,7 +577,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
         {preview.replies.map(item => <article className="event agent live-reply" key={item.id}>
           <strong className="event-label">{label}</strong><p>{item.text}</p></article>)}
       </>}
-    </div>
+    </div>}
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
       <div className="composer-controls">
         <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={2}
@@ -644,8 +691,7 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
         {diffError && <p role="alert" className="error">{diffError}</p>}
         {!diff && !diffError && <p className="muted">Loading diff…</p>}
         {diff && !diff.patch && <p className="muted">No file changes in this run.</p>}
-        {diff?.patch && <pre className="patch">{diff.patch.split('\n').map((line, index) => <span key={index}
-          className={line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''}>{line || ' '}{'\n'}</span>)}</pre>}
+        {diff?.patch && <DiffPatch patch={diff.patch} />}
         {diff?.truncated && <p className="muted">This preview is trimmed. The full changes are in the run’s worktree.</p>}
       </div>}
       {error && <p role="alert" className="error">{error}</p>}

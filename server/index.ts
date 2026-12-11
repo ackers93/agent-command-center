@@ -18,6 +18,7 @@ import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
 import { readNativeConversation } from './native-conversation.ts';
 import { claudeOutput, streamCodexTurn, type NativeOutput } from './native-stream.ts';
+import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -35,6 +36,10 @@ db.exec(`
     id INTEGER PRIMARY KEY, run TEXT REFERENCES runs(id), kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL
   );
   CREATE INDEX IF NOT EXISTS log_run ON logs(run, id);
+  CREATE TABLE IF NOT EXISTS native_diffs (
+    session TEXT NOT NULL, turn TEXT NOT NULL, at INTEGER NOT NULL, value TEXT NOT NULL,
+    PRIMARY KEY(session, turn)
+  );
 `);
 
 type SavedProject = Omit<Project, 'historyOnly'>;
@@ -483,6 +488,22 @@ function getNativeSession(id: string) {
 }
 
 const nativeId = z.object({ id: z.string().min(1).max(200) });
+app.get('/api/native-sessions/:id/diff', async (req, reply) => {
+  const { id } = nativeId.parse(req.params);
+  const { turn } = z.object({ turn: z.union([z.uuid(), z.literal('recorded')]).optional() }).parse(req.query);
+  const session = getNativeSession(id);
+  const turns = db.prepare('SELECT turn AS id, at FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20').all(id) as { id: string; at: number }[];
+  const selected = turn ?? turns[0]?.id ?? 'recorded';
+  reply.header('Cache-Control', 'no-store');
+  if (selected === 'recorded') {
+    try { return { turns, selected, diff: await recordedNativeDiff(session) }; }
+    catch { throw new AppError(502, 'The original agent could not load its recorded edits.'); }
+  }
+  const row = db.prepare('SELECT value FROM native_diffs WHERE session=? AND turn=?').get(id, selected) as { value: string } | undefined;
+  if (!row) throw new AppError(404, 'This follow-up has no saved diff.');
+  return { turns, selected, diff: JSON.parse(row.value) as Diff };
+});
+
 app.get('/api/native-sessions/:id/live', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
   const turn = nativeTurns.get(id);
@@ -506,6 +527,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     }
     const executable = await findCli(session.agent);
     if (!executable) throw new AppError(503, 'Install the original agent’s CLI before continuing this chat.');
+    const snapshot = await snapshotNativeWorktree(session.cwd).catch(() => undefined);
     const turn: NativeTurn = { id: randomUUID(), status: 'running' };
     const live: NativeLiveTurn = { id: turn.id, prompt, activity: 'Resuming conversation…', replies: [] };
     liveTurns.set(id, live);
@@ -535,8 +557,19 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       permissionDenied ||= blocked(text);
       signInRequired ||= /not logged in|not authenticated|please (?:log|sign) in|invalid api key|authentication required/i.test(text ?? '');
     }
-    function finish(failed: boolean) {
+    async function finish(failed: boolean) {
+      preparing.add(id);
       processes.delete(id);
+      if (snapshot) {
+        try {
+          live.activity = 'Capturing worktree changes…';
+          const diff = await snapshot.finish();
+          db.prepare('INSERT INTO native_diffs VALUES (?, ?, ?, ?)').run(id, turn.id, Date.now(), JSON.stringify(diff));
+          db.prepare('DELETE FROM native_diffs WHERE session=? AND turn NOT IN (SELECT turn FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20)').run(id, id);
+        } catch { /* Native recorded edits can still be reviewed where available. */ }
+        finally { await snapshot.discard().catch(() => {}); }
+      }
+      preparing.delete(id);
       turn.status = active?.interruption ? 'stopped' : failed || permissionDenied ? 'failed' : 'completed';
       if (turn.status === 'failed') {
         turn.error = signInRequired ? 'Sign in to the original agent and try again.'
@@ -578,7 +611,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       createInterface({ input: child.stderr }).on('line', inspect);
       child.on('error', () => { failed = true; });
       child.stdin.on('error', () => { failed = true; });
-      child.once('close', (code, signal) => finish(failed || code !== 0 || !!signal || !resumed));
+      child.once('close', (code, signal) => void finish(failed || code !== 0 || !!signal || !resumed));
       child.stdin.end(prompt);
     }
     return reply.code(202).send(turn);

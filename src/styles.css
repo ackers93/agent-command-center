@@ -273,6 +273,8 @@ code { font-size: .82em; }
 .diff-panel { display: grid; align-content: start; gap: 7px; }
 .diff-header { display: flex; min-width: 0; justify-content: space-between; align-items: center; gap: 7px; }
 .diff-header small { display: block; overflow-wrap: anywhere; }
+.native-diff select { min-width: 0; margin: 0; }
+.native-diff .diff-header button { flex-shrink: 0; }
 .patch { margin: 0; border: 1px solid var(--line); overflow: auto; width: 100%; font-size: 12px; line-height: 1.5; }
 .patch span { display: inline-block; min-width: 100%; padding: 0 6px; }
 .patch .added { background: var(--ready-bg); color: var(--ready); }

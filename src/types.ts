@@ -36,5 +36,6 @@ export type State = {
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };
+export type NativeDiff = { turns: { id: string; at: number }[]; selected: string; diff: Diff };
 
 export const canBulkArchive = (run: Run) => !run.archivedAt && run.status !== 'running' && run.status !== 'waiting';

@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeLiveTurn, NativeTurn, Run, State } from '../src/types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeTurn, Run, State } from '../src/types.ts';
 import { execute } from './providers.ts';
 import { discoverRepositories } from './project-folders.ts';
 
@@ -25,7 +25,7 @@ const externalClaudeId = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
 const externalCodexId = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
 const joinPath = require('node:path').join;
 const codexFollowup = process.env.CODEX_HOME && joinPath(process.env.CODEX_HOME, 'fixture-followup.json');
-const releasePath = agent => joinPath(process.env.VILLAGE_NATIVE_CHECKOUT, agent + '-release');
+const releasePath = agent => joinPath(process.env.CODEX_HOME, agent + '-release');
 const whenReleased = (agent, finish) => {
   const timer = setInterval(() => {
     if (!fs.existsSync(releasePath(agent))) return;
@@ -59,6 +59,7 @@ if (name === 'codex' && args[0] === 'app-server') {
         data: [{ items: [
           { type: 'userMessage', content: [{ type: 'text', text: older ? 'Older question' : 'Native Codex question' }] },
           { type: 'commandExecution', command: 'private command metadata' },
+          { type: 'fileChange', status: 'completed', changes: [{ path: 'history.txt', diff: '@@ -1 +1 @@\\n-old\\n+recorded edit' }] },
           { type: 'agentMessage', text: older ? 'Older answer' : 'Native Codex answer' },
           ...newItems,
         ] }],
@@ -83,6 +84,8 @@ if (name === 'codex' && args[0] === 'app-server') {
         notify('item/agentMessage/delta', { itemId: 'reply-id', delta: ' the original' });
         release = whenReleased('codex', () => {
           const text = 'Reply in the original codex chat';
+          fs.appendFileSync('README.md', 'Codex changed this tracked file\\n');
+          fs.writeFileSync('added-by-codex.txt', 'new file\\n');
           fs.writeFileSync(codexFollowup, JSON.stringify([
             { type: 'userMessage', content: [{ type: 'text', text: prompt }] }, { type: 'agentMessage', text },
           ]));
@@ -143,6 +146,7 @@ if (name === 'codex' && args[0] === 'app-server') {
       delta(' the original');
       whenReleased('claude', () => {
     const text = 'Reply in the original claude chat';
+    fs.appendFileSync('README.md', 'Claude changed this tracked file\\n');
     const transcript = joinPath(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fixture', sessionId + '.jsonl');
     const userId = require('node:crypto').randomUUID();
     function entry(type, uuid, parentUuid, content) {
@@ -205,6 +209,9 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     await execute('git', ['-C', project, 'add', 'README.md']);
     await execute('git', ['-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Initial']);
     await execute('git', ['-C', project, 'worktree', 'add', '--detach', nativeCheckout, 'HEAD']);
+    await writeFile(join(nativeCheckout, 'README.md'), 'original\nPre-existing edit\n');
+    await writeFile(join(nativeCheckout, 'already-staged.txt'), 'already staged\n');
+    await execute('git', ['-C', nativeCheckout, 'add', 'already-staged.txt']);
     const externalClaude = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
     const questionId = 'a94f7f16-cc91-4692-a651-13abec6611e2';
     await writeFile(join(claudeSessions, externalClaude + '.jsonl'), [
@@ -213,7 +220,13 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       { type: 'assistant', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e3', sessionId: externalClaude, parentUuid: questionId,
         timestamp: '2026-01-01T00:00:01.000Z', cwd: nativeCheckout, message: { role: 'assistant', content: [
           { type: 'tool_use', id: 'test', name: 'local tool' }, { type: 'text', text: 'Native Claude answer' },
+          { type: 'tool_use', id: 'edit-test', name: 'Edit', input: {
+            file_path: join(nativeCheckout, 'history.txt'), old_string: 'old Claude', new_string: 'recorded Claude edit',
+          } },
         ] } },
+      { type: 'user', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e4', sessionId: externalClaude,
+        parentUuid: 'a94f7f16-cc91-4692-a651-13abec6611e3', timestamp: '2026-01-01T00:00:02.000Z', cwd: nativeCheckout,
+        message: { role: 'user', content: [{ type: 'tool_result', tool_use_id: 'edit-test', content: 'Success' }] } },
       { type: 'custom-title', sessionId: externalClaude, customTitle: 'Outside Claude' },
     ].map(row => JSON.stringify(row)).join('\n') + '\n');
     const folderChat = 'fc9b5938-1152-44d8-8a55-1163c6d30b67';
@@ -292,6 +305,12 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     ] });
     assert.deepEqual((await conversation(outsideCodex.id, codexPage.older)).messages.map(message => message.text), ['Older question', 'Older answer']);
     const nativePath = (id: string) => '/native-sessions/' + encodeURIComponent(id);
+    const historyDiff = await request<NativeDiff>(nativePath(outsideCodex.id) + '/diff');
+    assert.equal(historyDiff.selected, 'recorded');
+    assert.match(historyDiff.diff.patch, /\+recorded edit/);
+    const claudeHistory = await request<NativeDiff>(nativePath('claude:' + externalClaude) + '/diff');
+    assert.equal(claudeHistory.selected, 'recorded');
+    assert.match(claudeHistory.diff.patch, /\+recorded Claude edit/);
     for (const [agent, id] of [['claude', 'claude:' + externalClaude], ['codex', outsideCodex.id]]) {
       const message = '--Keep working in this conversation\nwith this second line.';
       const turn = await request<NativeTurn>(nativePath(id) + '/follow-up', { prompt: message });
@@ -305,7 +324,7 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       const partial = await readFrame(frame => frame.replies.some(reply => reply.text === 'Reply in the original'));
       assert.equal(partial.replies.length, 1);
       assert.equal((await state()).nativeTurns?.[id].status, 'running');
-      await writeFile(join(nativeCheckout, agent + '-release'), '');
+      await writeFile(join(codexHome, agent + '-release'), '');
       const complete = await readFrame(frame => frame.replies.some(reply => reply.text === 'Reply in the original ' + agent + ' chat'));
       assert.equal(complete.replies.length, 1);
       await eventually(async () => {
@@ -315,6 +334,13 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       assert.deepEqual((await conversation(id)).messages.slice(-2), [
         { role: 'user', text: message }, { role: 'assistant', text: 'Reply in the original ' + agent + ' chat' },
       ]);
+      const captured = await request<NativeDiff>(nativePath(id) + '/diff');
+      assert.equal(captured.selected, turn.id);
+      assert.match(captured.diff.patch, new RegExp('\\+' + (agent === 'claude' ? 'Claude' : 'Codex') + ' changed this tracked file'));
+      assert.doesNotMatch(captured.diff.patch, /^\+Pre-existing edit|already-staged.txt/m);
+      if (agent === 'codex') assert.match(captured.diff.patch, /added-by-codex\.txt/);
+      const { stdout: staged } = await execute('git', ['-C', nativeCheckout, 'diff', '--cached', '--name-only']);
+      assert.equal(staged.trim(), 'already-staged.txt');
     }
     const stopPath = nativePath(outsideCodex.id);
     const nativeWaiting = await request<NativeTurn>(stopPath + '/follow-up', { prompt: 'wait for stop' });
