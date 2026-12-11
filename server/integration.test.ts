@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -21,7 +21,20 @@ if (args[0] === 'auth' || args[0] === 'login') {
   process.exit();
 }
 const sid = '6f302892-8cbe-4c7a-9d26-ae26a2984cf7';
-if (name === 'gemini') {
+if (name === 'codex' && args[0] === 'app-server') {
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const request = JSON.parse(line);
+    if (request.method === 'initialize') return print({ id: request.id, result: {} });
+    if (request.method === 'initialized') return;
+    if (request.method !== 'thread/name/set' || request.params.threadId !== sid) {
+      return print({ id: request.id, error: { message: 'Unexpected rename request' } });
+    }
+    fs.appendFileSync(require('node:path').join(process.env.CODEX_HOME, 'session_index.jsonl'), JSON.stringify({
+      id: request.params.threadId, thread_name: request.params.name, updated_at: new Date().toISOString(),
+    }) + '\\n');
+    print({ id: request.id, result: {} });
+  });
+} else if (name === 'gemini') {
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const message = JSON.parse(line);
     const respond = result => print({ jsonrpc: '2.0', id: message.id, result });
@@ -72,6 +85,11 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
       mkdir(bin), mkdir(project, { recursive: true }), mkdir(join(directory, '.gemini')),
       mkdir(claudeSessions, { recursive: true }), mkdir(codexHome),
     ]);
+    const transcript = join(claudeSessions, '6f302892-8cbe-4c7a-9d26-ae26a2984cf7.jsonl');
+    await writeFile(transcript, JSON.stringify({
+      type: 'user', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e1', sessionId: '6f302892-8cbe-4c7a-9d26-ae26a2984cf7',
+      timestamp: '2026-01-01T00:00:00.000Z', cwd: project, message: { role: 'user', content: 'Native title test' },
+    }) + '\n');
     await writeFile(join(directory, '.gemini', 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }));
     for (const name of ['claude', 'codex', 'gemini']) await writeFile(join(bin, name), fixture, { mode: 0o700 });
     await execute('git', ['init', project]);
@@ -139,7 +157,11 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     for (const agent of ['claude', 'codex', 'gemini'] as const) {
       const run = await start(agent, agent === 'gemini' ? 'ask a question' : 'first task');
       if (agent === 'gemini') await waitStatus(run.id, 'waiting');
-      if (agent === 'claude') await request('/runs/' + run.id, { title: 'Pinned Claude title' }, 'PATCH');
+      if (agent === 'claude') {
+        await eventually(async () => (await find(run.id))?.sessionId || undefined);
+        await request('/runs/' + run.id, { title: 'Pinned Claude title' }, 'PATCH');
+        assert.match(await readFile(transcript, 'utf8'), /"customTitle":"Pinned Claude title"/);
+      }
       await request('/runs/' + run.id + '/follow-up', { prompt: 'follow-up' });
       const done = await waitStatus(run.id, 'review');
       assert.ok(done.sessionId);
@@ -180,11 +202,6 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     const beforeNames = await state();
     const claudeRun = beforeNames.runs.find(run => run.agent === 'claude')!;
     const codexRun = beforeNames.runs.find(run => run.id === long.id)!;
-    const transcript = join(claudeSessions, claudeRun.sessionId + '.jsonl');
-    await writeFile(transcript, JSON.stringify({
-      type: 'user', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e1', sessionId: claudeRun.sessionId,
-      timestamp: '2026-01-01T00:00:00.000Z', cwd: project, message: { role: 'user', content: 'Native title test' },
-    }) + '\n');
     async function renameClaude(title: string) {
       await execute(process.execPath, ['--input-type=module', '-e',
         'import { renameSession } from "@anthropic-ai/claude-agent-sdk"; await renameSession(process.argv[1], process.argv[2]);',
@@ -202,6 +219,7 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     await Promise.all([waitTitle(claudeRun, 'Native Claude name'), waitTitle(codexRun, 'Native Codex name')]);
     await request('/runs/' + codexRun.id, { title: 'Edited in dashboard' }, 'PATCH');
     assert.equal((await find(codexRun.id))?.title, 'Edited in dashboard');
+    assert.match(await readFile(codexIndex, 'utf8'), /"thread_name":"Edited in dashboard"/);
     const live = await fetch(origin + '/api/events', { signal: AbortSignal.timeout(8000) });
     assert.ok(live.body);
     const reader = live.body.getReader();

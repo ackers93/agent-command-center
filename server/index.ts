@@ -14,7 +14,7 @@ import { z } from 'zod';
 import { agents, canBulkArchive, type Diff, type Log, type Mcp, type Project, type Run, type State } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
-import { readNativeTitles } from './native-titles.ts';
+import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -70,13 +70,16 @@ function getRun(id: string) {
 const titleInterval = 2500;
 let lastTitleCheck = 0;
 let checkingTitles = false;
+const renaming = new Set<string>();
 function syncNativeTitles(runs: Run[]) {
   if (checkingTitles || Date.now() - lastTitleCheck < titleInterval - 100) return;
   checkingTitles = true;
   lastTitleCheck = Date.now();
+  const revisions = new Map(runs.map(run => [run.id, run.nativeTitleRevision]));
   void readNativeTitles(runs).then(names => {
     for (const [id, name] of names) {
       const run = getRun(id);
+      if (renaming.has(id) || revisions.get(id) !== run.nativeTitleRevision) continue;
       const title = name.title.trim().replace(/\s+/g, ' ').slice(0, 500);
       if (!title || run.nativeTitleRevision === name.revision) continue;
       run.nativeTitleRevision = name.revision;
@@ -438,18 +441,35 @@ app.get('/api/runs/:id/diff', async req => {
   }
 });
 app.patch('/api/runs/:id', async req => {
-  const run = getRun(idSchema.parse((req.params as { id: string }).id));
-  const input = z.object({
-    title: z.string().trim().min(1).max(100).optional(),
-    archived: z.boolean().optional(),
-  }).refine(value => value.title !== undefined || value.archived !== undefined, 'Choose a session change.').parse(req.body);
-  if (input.archived && run.status === 'running') throw new AppError(409, 'Stop the active session before archiving it.');
-  if (input.title !== undefined) {
-    run.title = input.title.replace(/\s+/g, ' ');
-    run.titleSource = 'manual';
+  let run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const input = z.union([
+    z.strictObject({ title: z.string().trim().min(1).max(100) }),
+    z.strictObject({ archived: z.boolean() }),
+  ]).parse(req.body);
+  if ('title' in input) {
+    if (renaming.has(run.id)) throw new AppError(409, 'A rename is already in progress for this session.');
+    const title = input.title.replace(/\s+/g, ' ');
+    const linked = run.sessionId && (run.agent === 'claude' || run.agent === 'codex');
+    let revision: string | undefined;
+    if (linked) {
+      renaming.add(run.id);
+      try {
+        revision = await writeNativeTitle(run, title);
+      } catch (error) {
+        console.error('Unable to rename native session', error);
+        const agent = run.agent === 'claude' ? 'Claude Code' : 'Codex';
+        throw new AppError(502, `${agent} could not save the name. Check that the linked session still exists and try again.`);
+      } finally { renaming.delete(run.id); }
+      run = getRun(run.id);
+    }
+    run.title = title;
+    run.titleSource = linked ? 'native' : 'manual';
+    if (revision !== undefined) run.nativeTitleRevision = revision;
+  } else {
+    if (input.archived && run.status === 'running') throw new AppError(409, 'Stop the active session before archiving it.');
+    if (input.archived && !run.archivedAt) run.archivedAt = Date.now();
+    if (!input.archived) delete run.archivedAt;
   }
-  if (input.archived === true && !run.archivedAt) run.archivedAt = Date.now();
-  if (input.archived === false) delete run.archivedAt;
   saveRun(run);
   changed();
   return run;

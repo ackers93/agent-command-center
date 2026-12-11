@@ -59,11 +59,11 @@ surface in the activity log, where you can ask for a different approach.
 
 ## Session history
 
-Expand a repository under **Projects** to view its sessions. Use the pencil in
-an open session to rename it. When a linked Claude Code or Codex session is
-renamed in its native client, the dashboard picks up the saved title while open.
-A dashboard edit stays in place until the next native rename. Gemini can send
-title updates while its session is connected.
+Expand a repository under **Projects** to view its sessions. Use the pencil
+beside a session to rename it. For linked Claude Code and Codex sessions, the
+dashboard also saves the name in the agent's native session. Renames made in
+either agent appear in the dashboard while it is open. Gemini can send title
+updates while its session is connected.
 
 **Archive finished** clears completed, failed, and stopped sessions from that
 project's open list. Individual sessions can also be archived from their

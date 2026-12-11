@@ -1,10 +1,12 @@
-import { getSessionInfo } from '@anthropic-ai/claude-agent-sdk';
+import { getSessionInfo, renameSession } from '@anthropic-ai/claude-agent-sdk';
+import { spawn } from 'node:child_process';
 import { createReadStream } from 'node:fs';
 import { stat } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
 import { createInterface } from 'node:readline';
 import type { Run } from '../src/types.ts';
+import { findCli, providerEnv } from './providers.ts';
 
 type NativeName = { title: string; revision: string };
 type SessionTarget = Pick<Run, 'id' | 'agent' | 'sessionId'>;
@@ -64,4 +66,62 @@ export async function readNativeTitles(runs: SessionTarget[]) {
     })(),
   ]);
   return found;
+}
+
+export async function writeNativeTitle(run: SessionTarget, title: string): Promise<string | undefined> {
+  if (!run.sessionId) return;
+  if (run.agent === 'claude') {
+    await renameSession(run.sessionId, title);
+    return title;
+  }
+  if (run.agent !== 'codex') return;
+  await renameCodexThread(run.sessionId, title);
+  const stored = (await codexNames([run.sessionId]).catch(() => undefined))?.get(run.sessionId);
+  return stored?.title === title ? stored.revision : undefined;
+}
+
+async function renameCodexThread(threadId: string, name: string) {
+  const executable = await findCli('codex');
+  if (!executable) throw new Error('Codex CLI unavailable.');
+  const child = spawn(executable, ['app-server', '--listen', 'stdio://'], { env: providerEnv, stdio: ['pipe', 'pipe', 'ignore'] });
+  const lines = createInterface({ input: child.stdout });
+  await new Promise<void>((resolve, reject) => {
+    let finished = false;
+    const timeout = setTimeout(() => finish(new Error('Codex session rename timed out.')), 8000);
+    function finish(error?: Error) {
+      if (finished) return;
+      finished = true;
+      clearTimeout(timeout);
+      lines.close();
+      child.stdin.end();
+      if (error) {
+        child.kill();
+        reject(error);
+      } else {
+        const cleanup = setTimeout(() => child.kill(), 750);
+        cleanup.unref();
+        child.once('close', () => clearTimeout(cleanup));
+        resolve();
+      }
+    }
+    function send(message: object) {
+      child.stdin.write(JSON.stringify(message) + '\n');
+    }
+    child.on('error', finish);
+    child.stdin.on('error', finish);
+    child.stdout.on('error', finish);
+    child.once('close', () => finish(new Error('Codex exited before confirming the rename.')));
+    lines.on('line', line => {
+      if (finished) return;
+      let message: { id?: number; error?: { message?: string } };
+      try { message = JSON.parse(line); } catch { return; }
+      if (message?.id !== 1 && message?.id !== 2) return;
+      if (message.error) { finish(new Error(message.error.message || 'Codex rejected the session rename.')); return; }
+      if (message.id === 1) {
+        send({ method: 'initialized' });
+        send({ id: 2, method: 'thread/name/set', params: { threadId, name } });
+      } else finish();
+    });
+    send({ id: 1, method: 'initialize', params: { clientInfo: { name: 'agent-village', version: '0.1.0' } } });
+  });
 }

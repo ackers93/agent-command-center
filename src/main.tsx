@@ -84,6 +84,7 @@ function ProjectSessions({ projects, runs, selected, open, refresh }: {
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [archiving, setArchiving] = useState<string>();
+  const [renameRun, setRenameRun] = useState<Run>();
   const [error, setError] = useState('');
   const selectedProject = selected?.projectId;
   useEffect(() => {
@@ -113,12 +114,17 @@ function ProjectSessions({ projects, runs, selected, open, refresh }: {
   </div>;
 
   function sessionRow(run: Run) {
-    return <button className="project-session" type="button" key={run.id} aria-current={selected?.id === run.id ? 'true' : undefined}
-      title={`${run.title} · ${names[run.agent]} · ${statuses[run.status]}`} onClick={() => open(run)}>
-      <AgentIcon agent={run.agent} small />
-      <span className="sr-only">{names[run.agent]}:</span><span className="session-name">{run.title}</span>
-      {!run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={statuses[run.status]} />}
-    </button>;
+    return <div className="session-list-row" key={run.id}>
+      <button className="project-session" type="button" aria-current={selected?.id === run.id ? 'true' : undefined}
+        title={`${run.title} · ${names[run.agent]} · ${statuses[run.status]}`} onClick={() => open(run)}>
+        <AgentIcon agent={run.agent} small />
+        <span className="sr-only">{names[run.agent]}:</span><span className="session-name">{run.title}</span>
+        {!run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={statuses[run.status]} />}
+      </button>
+      <button className="icon-button" type="button" title="Rename session" aria-label={`Rename ${run.title}`} onClick={() => setRenameRun(run)}>
+        <Pencil size={14} />
+      </button>
+    </div>;
   }
 
   return <div className="project-sessions">
@@ -146,6 +152,7 @@ function ProjectSessions({ projects, runs, selected, open, refresh }: {
         </div>}
       </div>;
     })}
+    {renameRun && <RenameSessionDialog run={renameRun} refresh={refresh} close={() => setRenameRun(undefined)} />}
   </div>;
 }
 
@@ -332,6 +339,38 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   </dialog>;
 }
 
+function RenameSessionDialog({ run, close, refresh }: { run: Run; close: () => void; refresh: () => Promise<void> }) {
+  const [title, setTitle] = useState(run.title);
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  async function save(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    try {
+      await api('/runs/' + run.id, { title }, 'PATCH');
+      await refresh();
+      close();
+    } catch (error) { setError((error as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  const linked = run.sessionId && (run.agent === 'claude' || run.agent === 'codex');
+  return <Modal title="Rename session" onClose={() => { if (!busy) close(); }}>
+    <form className="modal-form" onSubmit={save}>
+      <label>Session name<input value={title} onChange={event => setTitle(event.target.value)}
+        required maxLength={100} autoFocus onFocus={event => event.currentTarget.select()} /></label>
+      {linked && <p className="muted">Updates the name in {run.agent === 'claude' ? 'Claude Code' : 'Codex'} too.</p>}
+      {error && <p className="error" role="alert">{error}</p>}
+      <div className="modal-actions">
+        <button type="button" className="secondary" disabled={busy} onClick={close}>Cancel</button>
+        <button className="primary" disabled={busy || !title.trim()}>{busy ? 'Saving…' : 'Save name'}</button>
+      </div>
+    </form>
+  </Modal>;
+}
+
 function RunDetail({ run, revision, tab, setTab, refresh }: {
   run: Run; revision: number; tab: ActivityTab; setTab: (tab: ActivityTab) => void; refresh: () => Promise<void>;
 }) {
@@ -341,7 +380,7 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [diffError, setDiffError] = useState('');
-  const [draftTitle, setDraftTitle] = useState<string>();
+  const [renaming, setRenaming] = useState(false);
   const cursor = useRef(0);
   const timeline = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
@@ -383,7 +422,6 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     try {
       await api(`/runs/${run.id}${action ? '/' + action : ''}`, body, method);
       if (action === 'follow-up' || action === 'redirect') setFollowup('');
-      if (method === 'PATCH' && 'title' in body) setDraftTitle(undefined);
       await refresh();
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
@@ -397,20 +435,15 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     } else grouped.push(entry);
   }
   return <div className="run-detail">
-    {draftTitle === undefined ? <div className="task-bar">
+    <div className="task-bar">
       <strong title={run.title}><i className={`run-diamond ${run.status}`} />{run.title}</strong>
-      <button type="button" className="icon-button rename-session" title="Rename session" aria-label="Rename session" onClick={() => setDraftTitle(run.title)}><Pencil size={14} /></button>
+      <button type="button" className="icon-button rename-session" title="Rename session" aria-label="Rename session" onClick={() => setRenaming(true)}><Pencil size={14} /></button>
       <div className="tabs" aria-label="Run view">
         <button type="button" aria-pressed={tab === 'activity'} onClick={() => setTab('activity')}><Activity size={15} /> Activity</button>
         <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab('diff')}><GitPullRequest size={15} /> Diff</button>
       </div>
-    </div> : <form className="task-bar rename-form" onSubmit={event => {
-      event.preventDefault();
-      if (draftTitle.trim()) void act('', { title: draftTitle }, 'PATCH');
-    }}><input aria-label="Session name" autoFocus required maxLength={100} value={draftTitle} onChange={event => setDraftTitle(event.target.value)} />
-      <button className="primary" disabled={busy || !draftTitle.trim()}>Save name</button>
-      <button className="icon-button" type="button" aria-label="Cancel rename" onClick={() => setDraftTitle(undefined)}><X size={16} /></button>
-    </form>}
+    </div>
+    {renaming && <RenameSessionDialog run={run} refresh={refresh} close={() => setRenaming(false)} />}
     {tab === 'activity' ? <div className="timeline" ref={timeline} aria-label="Run activity" tabIndex={0}
       onScroll={event => {
         const node = event.currentTarget;

@@ -384,11 +384,11 @@ legend { margin-bottom: 5px; }
 .project-session .run-diamond { width: 5px; height: 5px; flex-basis: 5px; margin-inline: 3px; }
 .project-empty, .project-archive summary { color: var(--muted); padding: 3px; font-size: 14px; }
 .project-archive summary { cursor: pointer; }
-.project-archive .project-session { margin-top: 4px; }
+.project-archive .session-list-row { margin-top: 4px; }
 .archive-finished { justify-self: start; font-size: 14px; min-height: 25px; }
 .task-bar .rename-session { margin-left: auto; width: 25px; height: 24px; }
-.rename-form input { margin: 0; min-width: 0; }
-.rename-form .primary { min-height: 31px; font-size: 15px; }
+.session-list-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: stretch; gap: 4px; }
+.session-list-row > .icon-button { width: 27px; height: auto; min-height: 29px; }
 .session-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
 .agent-status-refresh { justify-self: end; margin-top: -6px; }
 @media (max-width: 790px) { .project-sessions { max-height: 310px; } }
