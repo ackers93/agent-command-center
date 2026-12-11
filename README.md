@@ -1,0 +1,79 @@
+# Agent Village
+
+A single-user dashboard for Claude Code, Codex, and Gemini CLI. The dashboard and
+agent clients run on your Mac. The providers run the models.
+
+## Open from Finder
+
+Double-click **Agent Dashboard.app** in this project folder. It starts the local
+runner in the background and opens the dashboard in your default browser. A
+second launch opens the dashboard already running. You can drag the app into
+the Dock for easy access.
+
+Keep the app bundle in this project folder. If you need to recreate it on a
+Mac, run `npm ci`, `npm run build`, and `./macos/build-launcher.sh`.
+The launcher writes startup messages to `.local/launcher.log`.
+
+## Run locally
+
+Install Node.js 24 or newer and Git, then run:
+
+```sh
+npm ci
+npm run build
+npm start
+```
+
+Open http://127.0.0.1:4317. Keep the runner process open while agents work.
+Closing the browser or switching views does not stop an active run.
+
+The runner uses the native CLI accounts for model access. Install the three
+CLIs on your PATH, then use their normal sign-in flow:
+
+- Claude Code: `claude auth login`
+- Codex: `codex login`
+- Gemini CLI: `gemini`, then choose **Sign in with Google**
+
+A project-local Gemini install is also supported with
+`npm install --prefix .local/providers @google/gemini-cli`. For that install,
+use `npm run gemini:login` to sign in. After signing in,
+use **Refresh status**. Gemini’s card checks that Google sign-in was selected in the CLI. A run
+confirms the credentials work.
+
+## First run
+
+1. Click **New run** and pick a Git repository from `~/Desktop/code/`. Use **Other folder…** for a repository somewhere else.
+2. Select the agent, describe the task, and choose any MCP connections. The repository appears in **Projects** after starting its first run.
+3. Open the run to follow activity, send a follow-up, or review the diff.
+
+Runs start at the repository’s current commit in a separate detached worktree.
+Uncommitted source changes and ignored files stay in the original checkout.
+**Queue follow-up** runs your instruction on the same provider session after the
+active turn. **Interrupt and steer** interrupts the active turn and resumes that
+session with your new prompt. **Mark reviewed** clears an inbox item. Apply any
+changes you want to keep from the displayed worktree.
+
+The inbox includes completed runs, failures, stopped runs, and questions.
+CLI turns run without an interactive approval dialog. Reported permission blocks
+surface in the activity log, where you can ask for a different approach.
+
+## MCP
+
+Add a Streamable HTTP endpoint under **MCP connections** and select it when
+starting a run. Public endpoints work directly. For a bearer-protected endpoint,
+set the secret in the shell starting the runner and save only the environment
+variable name in the dashboard. Local HTTP endpoints can use localhost. A server
+that requires an interactive OAuth setup may need provider-specific authorization.
+
+Connection selections are captured with each run for its follow-ups. Removing
+a connection removes it from the list for new runs.
+
+## Data and development
+
+By default, SQLite and run worktrees live under the ignored `.local/` directory.
+Use `VILLAGE_DATA_DIR` and `VILLAGE_PORT` to change the storage path and port.
+The server binds to loopback for local use.
+
+Run `npm start` in one terminal and `npm run dev` in another for hot reload.
+Run `npm test` to exercise the API, worktrees, and the three CLI adapters with
+fixture agents.

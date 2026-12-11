@@ -1,0 +1,162 @@
+import assert from 'node:assert/strict';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { once } from 'node:events';
+import { mkdir, mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { createServer } from 'node:net';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { setTimeout } from 'node:timers/promises';
+import { test } from 'node:test';
+import type { Agent, Diff, FolderSuggestion, Log, Run, State } from '../src/types.ts';
+import { execute } from './providers.ts';
+import { discoverRepositories } from './project-folders.ts';
+
+const fixture = `#!/usr/bin/env node
+const fs = require('node:fs');
+const name = require('node:path').basename(process.argv[1]);
+const args = process.argv.slice(2);
+const print = value => console.log(JSON.stringify(value));
+if (args[0] === 'auth' || args[0] === 'login') {
+  console.log(name === 'claude' ? JSON.stringify({ loggedIn: true, authMethod: 'claude.ai' }) : 'Logged in using ChatGPT');
+  process.exit();
+}
+const sid = '6f302892-8cbe-4c7a-9d26-ae26a2984cf7';
+if (name === 'gemini') {
+  require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+    const message = JSON.parse(line);
+    const respond = result => print({ jsonrpc: '2.0', id: message.id, result });
+    if (message.method === 'initialize') return respond({ protocolVersion: 1 });
+    if (message.method === 'session/new' || message.method === 'session/load') {
+      if (message.params.mcpServers[0]?.url !== 'https://example.com/mcp') throw new Error('Gemini did not receive the MCP');
+      if (message.method === 'session/load' && message.params.sessionId !== sid) throw new Error('Gemini did not resume');
+      return respond({ sessionId: sid });
+    }
+    if (message.method !== 'session/prompt') return;
+    const prompt = message.params.prompt[0].text.split('\\n\\nIf you')[0];
+    const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished gemini';
+    fs.writeFileSync('gemini.txt', text + '\\n');
+    print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
+    respond({ stopReason: 'end_turn' });
+  });
+} else {
+const prompt = args.at(-1).split('\\n\\nIf you')[0];
+const config = args.join(' ');
+if (!config.includes('https://example.com/mcp')) throw new Error('MCP config was not passed');
+if ((prompt.includes('follow-up') || prompt.includes('redirected')) && !args.includes(sid)) throw new Error('Provider session was not resumed');
+if (name === 'claude') print({ type: 'system', subtype: 'init', session_id: sid });
+if (name === 'codex') print({ type: 'thread.started', thread_id: sid });
+const send = () => {
+  if (prompt.includes('long turn')) return;
+  const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished ' + name;
+  fs.writeFileSync(name + '.txt', text + '\\n');
+  if (name === 'claude') print({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
+  if (name === 'codex') print({ type: 'item.completed', item: { type: 'agent_message', text } });
+};
+if (prompt.includes('long turn')) setInterval(send, 1000);
+else setTimeout(send, 220);
+}
+`;
+
+test('launches all agents with a selected MCP, resumes turns, and reviews isolated changes', { timeout: 20_000 }, async () => {
+  const directory = await mkdtemp(join(tmpdir(), 'agent-village-test-'));
+  let server: ChildProcess | undefined;
+  try {
+    const bin = join(directory, 'bin');
+    const project = join(directory, 'Workspace', 'repo');
+    await Promise.all([mkdir(bin), mkdir(project, { recursive: true }), mkdir(join(directory, '.gemini'))]);
+    await writeFile(join(directory, '.gemini', 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }));
+    for (const name of ['claude', 'codex', 'gemini']) await writeFile(join(bin, name), fixture, { mode: 0o700 });
+    await execute('git', ['init', project]);
+    await writeFile(join(project, 'README.md'), 'original\n');
+    await execute('git', ['-C', project, 'add', 'README.md']);
+    await execute('git', ['-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Initial']);
+    const probe = createServer().listen(0, '127.0.0.1');
+    await once(probe, 'listening');
+    const address = probe.address();
+    assert.ok(address && typeof address !== 'string');
+    const port = address.port;
+    probe.close();
+    await once(probe, 'close');
+
+    server = spawn(process.execPath, ['server/index.ts'], {
+      env: { ...process.env, PATH: bin + ':' + process.env.PATH, GEMINI_CLI_HOME: directory, VILLAGE_DATA_DIR: join(directory, 'data'), VILLAGE_PORT: String(port) },
+      stdio: ['ignore', 'pipe', 'pipe'],
+    });
+    let errors = '';
+    server.stderr?.on('data', chunk => { errors += chunk; });
+    const origin = `http://127.0.0.1:${port}`;
+    async function request<T>(path: string, body?: unknown): Promise<T> {
+      const response = await fetch(origin + '/api' + path, body !== undefined ? {
+        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+      } : undefined);
+      const data = await response.json();
+      assert.ok(response.ok, JSON.stringify(data));
+      return data as T;
+    }
+    async function eventually<T>(probe: () => Promise<T | undefined>) {
+      for (let i = 0; i < 150; i++) {
+        if (server?.exitCode !== null) throw new Error(errors || 'Server exited.');
+        const result = await probe();
+        if (result !== undefined) return result;
+        await setTimeout(35);
+      }
+      throw new Error('Timed out waiting for the runner. ' + errors);
+    }
+    const state = () => request<State>('/state');
+    await eventually(() => state().catch(() => undefined));
+    const rejected = await fetch(origin + '/api/state', { headers: { Origin: 'https://example.com' } });
+    assert.equal(rejected.status, 403);
+    await Promise.all([
+      mkdir(join(directory, 'Project Alpha')),
+      mkdir(join(directory, 'Project Beta')),
+      writeFile(join(directory, 'Project Notes'), 'not a folder'),
+    ]);
+    const suggestions = await request<FolderSuggestion[]>('/project-folders?path=' + encodeURIComponent(join(directory, 'pro')));
+    assert.deepEqual(suggestions, [
+      { name: 'Project Alpha', path: join(directory, 'Project Alpha') + '/' },
+      { name: 'Project Beta', path: join(directory, 'Project Beta') + '/' },
+    ]);
+    assert.deepEqual(await discoverRepositories(directory), [{ path: project, label: 'Workspace/repo' }]);
+    assert.equal((await state()).projects.length, 0);
+    const mcp = await request<{ id: string }>('/mcps', { name: 'docs', url: 'https://example.com/mcp' });
+    const start = (agent: Agent, task: string, projectId?: string) => request<Run>('/runs', {
+      agent, ...(projectId ? { projectId } : { repositoryPath: project }), task, mcpIds: [mcp.id],
+    });
+    const find = async (id: string) => (await state()).runs.find(run => run.id === id);
+    const waitStatus = (id: string, status: Run['status']) => eventually(async () => {
+      const found = await find(id);
+      return found?.status === status ? found : undefined;
+    });
+
+    for (const agent of ['claude', 'codex', 'gemini'] as const) {
+      const run = await start(agent, agent === 'gemini' ? 'ask a question' : 'first task');
+      if (agent === 'gemini') await waitStatus(run.id, 'waiting');
+      await request('/runs/' + run.id + '/follow-up', { prompt: 'follow-up' });
+      const done = await waitStatus(run.id, 'review');
+      assert.ok(done.sessionId);
+      const events = await request<Log[]>('/runs/' + run.id + '/logs');
+      assert.ok(events.some(entry => entry.kind === 'user' && entry.text === 'follow-up'));
+      const diff = await request<Diff>('/runs/' + run.id + '/diff');
+      assert.match(diff.patch, new RegExp('\\+Finished ' + agent));
+      await request('/runs/' + run.id + '/review', {});
+      assert.equal((await find(run.id))?.status, 'reviewed');
+    }
+
+    const saved = (await state()).projects;
+    assert.equal(saved.length, 1);
+    const registered = await request<{ id: string }>('/projects', { path: project });
+    assert.equal(registered.id, saved[0].id);
+    const long = await start('codex', 'long turn', registered.id);
+    await eventually(async () => (await find(long.id))?.sessionId || undefined);
+    await request('/runs/' + long.id + '/redirect', { prompt: 'redirected' });
+    await waitStatus(long.id, 'review');
+    const result = await execute('git', ['-C', project, 'status', '--porcelain']);
+    assert.equal(result.stdout, '');
+  } finally {
+    if (server && server.exitCode === null) {
+      server.kill('SIGTERM');
+      await once(server, 'exit');
+    }
+    await rm(directory, { recursive: true, force: true });
+  }
+});

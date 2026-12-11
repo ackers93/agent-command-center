@@ -1,0 +1,451 @@
+import Fastify from 'fastify';
+import fastifyStatic from '@fastify/static';
+import { spawn, type ChildProcess } from 'node:child_process';
+import { randomUUID } from 'node:crypto';
+import { existsSync } from 'node:fs';
+import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
+import type { ServerResponse } from 'node:http';
+import { tmpdir } from 'node:os';
+import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { createInterface } from 'node:readline';
+import { DatabaseSync } from 'node:sqlite';
+import { fileURLToPath } from 'node:url';
+import { z } from 'zod';
+import { agents, type Diff, type Log, type Mcp, type Project, type Run, type State } from '../src/types.ts';
+import { blocked, execute, findCli, interpret, invocation, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
+import { runGemini } from './gemini.ts';
+import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
+
+const root = dirname(dirname(fileURLToPath(import.meta.url)));
+const data = resolve(process.env.VILLAGE_DATA_DIR ?? join(root, '.local'));
+const port = Number(process.env.VILLAGE_PORT ?? 4317);
+await mkdir(data, { recursive: true, mode: 0o700 });
+const db = new DatabaseSync(join(data, 'village.sqlite'));
+db.exec(`
+  PRAGMA journal_mode = WAL;
+  PRAGMA foreign_keys = ON;
+  CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS mcps (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, tokenEnv TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS logs (
+    id INTEGER PRIMARY KEY, run TEXT REFERENCES runs(id), kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL
+  );
+  CREATE INDEX IF NOT EXISTS log_run ON logs(run, id);
+`);
+
+const listProjects = () => db.prepare('SELECT * FROM projects ORDER BY name').all() as Project[];
+const listMcps = () => db.prepare('SELECT * FROM mcps ORDER BY name').all() as Mcp[];
+const listRuns = () => (db.prepare('SELECT value FROM runs').all() as { value: string }[])
+  .map(row => JSON.parse(row.value) as Run).sort((a, b) => b.updated - a.updated);
+const saveRun = (run: Run) => db.prepare('INSERT INTO runs VALUES (?, ?) ON CONFLICT(id) DO UPDATE SET value=excluded.value')
+  .run(run.id, JSON.stringify(run));
+const logs = db.prepare('INSERT INTO logs (run, kind, text, at) VALUES (?, ?, ?, ?)');
+const subscribers = new Set<ServerResponse>();
+let changeTimer: ReturnType<typeof setTimeout> | undefined;
+type ActiveTurn = { child: ChildProcess; interruption: 'stop' | 'redirect' | null; cancel?: (sessionId: string) => void };
+const processes = new Map<string, ActiveTurn>();
+const preparing = new Set<string>();
+let providers = {} as State['providers'];
+
+function changed() {
+  changeTimer ??= setTimeout(() => {
+    changeTimer = undefined;
+    for (const response of subscribers) {
+      if (!response.write('event: update\ndata: {}\n\n')) response.destroy();
+    }
+  }, 170);
+}
+function update(run: Run) { run.updated = Date.now(); saveRun(run); changed(); }
+function log(run: Run, kind: Log['kind'], text: string) {
+  if (!text.trim() && kind !== 'agent') return;
+  logs.run(run.id, kind, text.slice(0, 32_000), Date.now());
+  changed();
+}
+function getRun(id: string) {
+  const row = db.prepare('SELECT value FROM runs WHERE id=?').get(id) as { value: string } | undefined;
+  if (!row) throw new AppError(404, 'Run not found.');
+  return JSON.parse(row.value) as Run;
+}
+function terminate(child: ChildProcess, signal: NodeJS.Signals) {
+  if (!child.pid) return;
+  try { process.kill(-child.pid, signal); }
+  catch (error) {
+    if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal);
+  }
+}
+
+for (const run of listRuns()) {
+  if (run.status !== 'running') continue;
+  run.status = 'stopped';
+  log(run, 'system', 'The runner restarted. You can continue this run with a follow-up.');
+  update(run);
+}
+
+async function refreshProviders() {
+  providers = Object.fromEntries(await Promise.all(agents.map(async agent => [agent, await providerStatus(agent)]))) as State['providers'];
+  changed();
+}
+await refreshProviders();
+
+function git(path: string, args: string[], maxBuffer = 3_000_000) {
+  return execute('git', ['-C', path, ...args], { env: providerEnv, maxBuffer, timeout: 25_000 });
+}
+
+async function readDiff(run: Run): Promise<Diff> {
+  const [summary, tracked, untracked] = await Promise.all([
+    git(run.worktree, ['status', '--short']),
+    git(run.worktree, ['diff', '--no-ext-diff', '--no-textconv', run.base, '--']),
+    git(run.worktree, ['ls-files', '--others', '--exclude-standard', '-z']),
+  ]);
+  const paths = untracked.stdout.split('\0').filter(Boolean);
+  const limit = 450_000;
+  let patch = tracked.stdout;
+  let truncated = paths.length > 40;
+  for (const path of paths.slice(0, 40)) {
+    if (patch.length >= limit) { truncated = true; break; }
+    try {
+      await git(run.worktree, ['diff', '--no-index', '--no-ext-diff', '--no-textconv', '--', '/dev/null', path], limit);
+    } catch (error) {
+      const diffError = error as { code?: string | number; stdout?: string };
+      if (diffError.code === 1 || diffError.code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+        patch += diffError.stdout ?? '';
+        truncated ||= diffError.code !== 1;
+      } else throw error;
+    }
+  }
+  return { status: summary.stdout, patch: patch.slice(0, limit), truncated: truncated || patch.length > limit };
+}
+
+async function runTurn(run: Run, prompt: string) {
+  preparing.add(run.id);
+  run.status = 'running';
+  log(run, 'user', prompt);
+  update(run);
+  try {
+    const executable = await findCli(run.agent);
+    if (!executable) throw new Error(`Install the ${run.agent} CLI and make it available on PATH.`);
+    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.';
+    const { args, env } = invocation(run, request);
+    const secrets = run.mcps.flatMap(server => {
+      const token = server.tokenEnv && env[server.tokenEnv];
+      return token ? [token, JSON.stringify(token).slice(1, -1)] : [];
+    });
+    const redact = (text: string) => secrets.reduce((value, secret) => value.replaceAll(secret, '[redacted]'), text);
+    const child = spawn(executable, args, { cwd: run.worktree, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+    const active: ActiveTurn = { child, interruption: null };
+    processes.set(run.id, active);
+    preparing.delete(run.id);
+    let attention = false;
+    let failed = false;
+    let protocolCompleted = false;
+    let ending = '';
+    let buffer = '';
+    let flushTimer: ReturnType<typeof setTimeout> | undefined;
+    const flush = () => {
+      clearTimeout(flushTimer);
+      flushTimer = undefined;
+      if (buffer) log(run, 'agent', redact(buffer));
+      buffer = '';
+    };
+    function receive(event: AgentEvent) {
+      if (event.sessionId && !run.sessionId) {
+        run.sessionId = event.sessionId;
+        const latest = getRun(run.id);
+        latest.sessionId = event.sessionId;
+        update(latest);
+      }
+      attention ||= !!event.attention;
+      failed ||= !!event.failed;
+      if (!event.kind || event.text === undefined) return;
+      if (run.agent === 'gemini' && event.kind === 'agent') {
+        buffer += event.text;
+        ending = (ending + event.text).slice(-2048);
+        if (buffer.length > 4000) flush();
+        else flushTimer ??= setTimeout(flush, 240);
+      } else {
+        flush();
+        if (event.kind === 'agent') ending = event.text.slice(-2048);
+        log(run, event.kind, redact(event.text));
+      }
+    }
+    if (run.agent === 'gemini') {
+      active.cancel = runGemini(child, run, request, env, receive, () => { protocolCompleted = true; });
+    } else {
+      child.stdin.end();
+      const stdout = createInterface({ input: child.stdout });
+      stdout.on('line', line => { for (const event of interpret(run.agent, line)) receive(event); });
+    }
+    const stderr = createInterface({ input: child.stderr });
+    stderr.on('line', line => {
+      const clean = line.replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, '');
+      if (clean.length < 2 || /^(Loaded cached credentials|ExperimentalWarning)/i.test(clean)) return;
+      attention ||= blocked(clean);
+      log(run, 'system', redact(clean));
+    });
+    child.on('error', error => { failed = true; log(run, 'system', error.message); });
+    child.on('close', (code, signal) => {
+      flush();
+      processes.delete(run.id);
+      const latest = getRun(run.id);
+      latest.status = active.interruption ? 'stopped' : attention ? 'waiting'
+        : failed || (!protocolCompleted && (code !== 0 || signal || run.agent === 'gemini')) ? 'failed' : /\bNEEDS_INPUT\s*:/i.test(ending) ? 'waiting' : 'review';
+      if (latest.status === 'failed') log(latest, 'system', `Agent exited (${signal ?? code ?? 'error'}).`);
+      const next = latest.queued;
+      latest.queued = null;
+      if (next && active.interruption !== 'stop' && latest.sessionId && latest.status !== 'failed') {
+        void runTurn(latest, next);
+      } else {
+        if (next && active.interruption !== 'stop') {
+          latest.queued = next;
+          log(latest, 'system', 'The follow-up is saved. Send it again once the agent can resume.');
+        }
+        update(latest);
+      }
+    });
+  } catch (error) {
+    const latest = getRun(run.id);
+    latest.status = 'failed';
+    log(latest, 'system', (error as Error).message);
+    update(latest);
+  } finally {
+    preparing.delete(run.id);
+  }
+}
+
+class AppError extends Error {
+  status: number;
+  constructor(status: number, message: string) { super(message); this.status = status; }
+}
+const app = Fastify({ logger: false, bodyLimit: 96 * 1024 });
+app.addHook('onRequest', async (req, reply) => {
+  const { host, origin } = req.headers;
+  if (!/^(localhost|127\.0\.0\.1)(:\d+)?$/.test(host ?? '')) return reply.code(403).send({ error: 'Use the local dashboard address.' });
+  if (origin && origin !== `http://${host}`) return reply.code(403).send({ error: 'Use the dashboard to make this request.' });
+  if (req.headers['sec-fetch-site'] === 'cross-site' && req.url.startsWith('/api/')) {
+    return reply.code(403).send({ error: 'Open the dashboard directly.' });
+  }
+});
+app.setErrorHandler((error, _req, reply) => {
+  if (error instanceof AppError) return reply.code(error.status).send({ error: error.message });
+  if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues[0]?.message ?? 'Check the form and try again.' });
+  const detail = error as { statusCode?: number; message?: string };
+  const status = typeof detail.statusCode === 'number' && detail.statusCode < 500 ? detail.statusCode : 500;
+  if (status === 500) console.error(error);
+  return reply.code(status).send({ error: status === 500 ? 'The runner could not complete this request.' : detail.message });
+});
+
+app.get('/api/state', () => ({ projects: listProjects(), mcps: listMcps(), runs: listRuns(), providers }));
+app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });
+app.get('/api/events', (req, reply) => {
+  reply.hijack();
+  const response = reply.raw;
+  response.writeHead(200, { 'Content-Type': 'text/event-stream', 'Cache-Control': 'no-cache', Connection: 'keep-alive' });
+  response.write('event: update\ndata: {}\n\n');
+  subscribers.add(response);
+  const heartbeat = setInterval(() => {
+    if (!response.write(': heartbeat\n\n')) response.destroy();
+  }, 20_000);
+  req.raw.on('close', () => { clearInterval(heartbeat); subscribers.delete(response); });
+});
+
+const idSchema = z.uuid();
+const promptSchema = z.string().trim().min(1, 'Write a task or follow-up.').max(16_000);
+app.get('/api/project-folders', req => {
+  const { path } = z.object({ path: z.string().max(4096) }).parse(req.query);
+  return completeProjectFolders(path);
+});
+
+app.get('/api/repositories', () => discoverRepositories());
+
+let choosingFolder = false;
+app.post('/api/project-folders/choose', async (_req, reply) => {
+  const bundle = join(root, 'Agent Dashboard.app');
+  const executable = join(bundle, 'Contents', 'MacOS', 'AgentDashboard');
+  if (process.platform !== 'darwin' || !existsSync(executable)) {
+    throw new AppError(503, 'The Mac folder picker is unavailable. Type a path to use autocomplete.');
+  }
+  if (choosingFolder) throw new AppError(409, 'The folder picker is already open.');
+  choosingFolder = true;
+  const controller = new AbortController();
+  const closed = () => { if (!reply.raw.writableEnded) controller.abort(); };
+  reply.raw.once('close', closed);
+  let exchange: string | undefined;
+  try {
+    const directory = await defaultPickerDirectory();
+    exchange = await mkdtemp(join(tmpdir(), 'agent-dashboard-picker-'));
+    const responsePath = join(exchange, 'response.json');
+    await writeFile(responsePath, '', { mode: 0o600 });
+    await execute('/usr/bin/open', ['-n', '-W', '--stdout', responsePath, '-a', bundle, '--args', '--choose-folder', directory, exchange], {
+      env: providerEnv, signal: controller.signal, maxBuffer: 16_384,
+    });
+    const path = z.string().nullable().parse(JSON.parse(await readFile(responsePath, 'utf8')));
+    return { path };
+  } catch {
+    throw new AppError(503, 'The Mac folder picker could not open. Type a path to use autocomplete.');
+  } finally {
+    if (exchange) await rm(exchange, { recursive: true, force: true });
+    choosingFolder = false;
+    reply.raw.off('close', closed);
+  }
+});
+
+async function resolveRepository(input: string) {
+  const entered = expandHome(input);
+  if (!isAbsolute(entered)) throw new AppError(400, 'Enter an absolute path to a local Git repository.');
+  try {
+    const { stdout } = await git(await realpath(entered), ['rev-parse', '--show-toplevel']);
+    const path = await realpath(stdout.trimEnd());
+    const { stdout: head } = await git(path, ['rev-parse', '--verify', 'HEAD']);
+    return { path, base: head.trim() };
+  } catch { throw new AppError(400, 'Choose a local Git repository with at least one commit.'); }
+}
+
+function registerProject(path: string, name?: string) {
+  const project = { id: randomUUID(), name: name || basename(path), path };
+  db.prepare('INSERT INTO projects (id, path, name) VALUES (?, ?, ?) ON CONFLICT(path) DO NOTHING')
+    .run(project.id, project.path, project.name);
+  return db.prepare('SELECT * FROM projects WHERE path=?').get(path) as Project;
+}
+
+app.post('/api/projects', async (req, reply) => {
+  const input = z.object({ path: z.string().trim().min(1).max(4096), name: z.string().trim().max(80).optional() }).parse(req.body);
+  const { path } = await resolveRepository(input.path);
+  const project = registerProject(path, input.name);
+  changed();
+  return reply.code(201).send(project);
+});
+app.post('/api/mcps', async (req, reply) => {
+  const input = z.object({
+    name: z.string().trim().regex(/^[a-zA-Z0-9][a-zA-Z0-9_-]{0,63}$/, 'Use letters, numbers, hyphens, or underscores for the MCP name.'),
+    url: z.url().max(2000),
+    tokenEnv: z.string().trim().regex(/^(?:[a-zA-Z_][a-zA-Z0-9_]*)?$/, 'Enter an environment variable name for the token.').default(''),
+  }).parse(req.body);
+  const url = new URL(input.url);
+  if (url.username || url.password || url.search || url.hash ||
+      !(url.protocol === 'https:' || (url.protocol === 'http:' && ['localhost', '127.0.0.1', '[::1]'].includes(url.hostname)))) {
+    throw new AppError(400, 'Use an HTTPS MCP URL or local HTTP endpoint, with credentials in a token environment variable.');
+  }
+  if (listMcps().some(server => server.name === input.name)) throw new AppError(409, 'That connection name is already in use.');
+  const mcp = { id: randomUUID(), ...input };
+  db.prepare('INSERT INTO mcps VALUES (?, ?, ?, ?)').run(mcp.id, mcp.name, mcp.url, mcp.tokenEnv);
+  changed();
+  return reply.code(201).send(mcp);
+});
+app.delete('/api/mcps/:id', async req => {
+  const id = idSchema.parse((req.params as { id: string }).id);
+  db.prepare('DELETE FROM mcps WHERE id=?').run(id);
+  changed();
+  return { ok: true };
+});
+
+app.post('/api/runs', async (req, reply) => {
+  const input = z.object({
+    projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
+    agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]),
+  }).refine(value => Boolean(value.projectId) !== Boolean(value.repositoryPath), 'Choose a Git repository for this run.').parse(req.body);
+  if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
+  const savedProject = input.projectId ? listProjects().find(candidate => candidate.id === input.projectId) : undefined;
+  if (input.projectId && !savedProject) throw new AppError(404, 'Project not found.');
+  const mcps = listMcps().filter(server => input.mcpIds.includes(server.id));
+  if (mcps.length !== new Set(input.mcpIds).size) throw new AppError(400, 'An MCP connection was removed. Reselect the connections.');
+  const unsigned = providers[input.agent]?.auth === 'sign-in-required';
+  if (unsigned) throw new AppError(409, 'Sign in with the official CLI, then refresh agent status.');
+  if (!providers[input.agent]?.installed) throw new AppError(409, 'Install this agent’s CLI, then refresh agent status.');
+  const id = randomUUID();
+  preparing.add(id);
+  try {
+    const { path, base } = await resolveRepository(savedProject?.path ?? input.repositoryPath!);
+    const directory = join(data, 'runs', id);
+    await mkdir(directory, { recursive: true, mode: 0o700 });
+    const worktree = join(directory, 'worktree');
+    await git(path, ['worktree', 'add', '--detach', worktree, base]);
+    const project = savedProject ?? registerProject(path);
+    const run: Run = {
+      id, projectId: project.id, agent: input.agent, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
+      status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
+    };
+    saveRun(run);
+    void runTurn(run, input.task);
+    return reply.code(201).send(run);
+  } catch (error) {
+    preparing.delete(id);
+    throw error;
+  }
+});
+app.get('/api/runs/:id/logs', req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const after = z.coerce.number().int().min(0).default(0).parse((req.query as { after?: string }).after);
+  return db.prepare('SELECT id, kind, text, at FROM logs WHERE run=? AND id>? ORDER BY id LIMIT 250').all(run.id, after);
+});
+app.get('/api/runs/:id/diff', async req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  try { return await readDiff(run); }
+  catch (error) {
+    if ((error as { code?: string }).code === 'ERR_CHILD_PROCESS_STDIO_MAXBUFFER') {
+      throw new AppError(413, 'This diff is too large for the browser. Review it in the run workspace.');
+    }
+    throw new AppError(409, 'Git could not read this workspace. Check that its worktree still exists.');
+  }
+});
+app.post('/api/runs/:id/follow-up', async req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  if (run.status === 'running') {
+    run.queued = prompt;
+    update(run);
+  } else {
+    if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
+    
+    run.queued = null;
+    void runTurn(run, prompt);
+  }
+  return { ok: true };
+});
+app.post('/api/runs/:id/stop', async req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const active = processes.get(run.id);
+  if (!active) throw new AppError(409, 'This run is no longer active.');
+  active.interruption = 'stop';
+  run.queued = null;
+  update(run);
+  if (active.cancel && run.sessionId) active.cancel(run.sessionId);
+  else terminate(active.child, 'SIGTERM');
+  setTimeout(() => {
+    if (processes.get(run.id) === active) terminate(active.child, 'SIGKILL');
+  }, 3000).unref();
+  return { ok: true };
+});
+app.post('/api/runs/:id/redirect', async req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  const active = processes.get(run.id);
+  if (!active || !run.sessionId || active.interruption) throw new AppError(409, 'Wait until the agent opens a session before interrupting.');
+  active.interruption = 'redirect';
+  run.queued = prompt;
+  update(run);
+  if (active.cancel) active.cancel(run.sessionId);
+  else terminate(active.child, 'SIGINT');
+  setTimeout(() => {
+    if (processes.get(run.id) === active) terminate(active.child, 'SIGKILL');
+  }, 5000).unref();
+  return { ok: true };
+});
+app.post('/api/runs/:id/review', async req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  if (run.status === 'running') throw new AppError(409, 'Wait for the run to finish before marking it reviewed.');
+  run.status = 'reviewed';
+  update(run);
+  return { ok: true };
+});
+
+if (existsSync(join(root, 'dist', 'index.html'))) await app.register(fastifyStatic, { root: join(root, 'dist') });
+for (const signal of ['SIGINT', 'SIGTERM'] as const) {
+  process.once(signal, () => {
+    for (const active of processes.values()) { active.interruption = 'stop'; terminate(active.child, 'SIGTERM'); }
+    for (const subscriber of subscribers) subscriber.end();
+    void app.close();
+  });
+}
+
+await app.listen({ host: '127.0.0.1', port });
+console.log(`Agent Village: http://127.0.0.1:${port}`);

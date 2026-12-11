@@ -1,0 +1,591 @@
+import { StrictMode, useEffect, useId, useRef, useState } from 'react';
+import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
+import { createRoot } from 'react-dom/client';
+import {
+  Activity, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
+  Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, Plus, Plug, RefreshCw,
+  Send, Square, Terminal, Trash2, Users, X,
+} from 'lucide-react';
+import { agents, defaultRepositoryPath, names } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, Project, RepositoryChoice, Run, State, Status } from './types.ts';
+import '@fontsource/pixelify-sans/latin-400.css';
+import '@fontsource/pixelify-sans/latin-700.css';
+import './styles.css';
+
+type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects';
+type Dialog = 'run' | 'project' | 'mcp';
+type ActivityTab = 'activity' | 'diff';
+type Selection = { agent: Agent; runId?: string; tab: ActivityTab };
+const nav = [
+  { id: 'overview', label: 'Overview', icon: House },
+  { id: 'inbox', label: 'Inbox', icon: Inbox },
+  { id: 'runs', label: 'Runs', icon: Activity },
+  { id: 'connections', label: 'MCP Connections', icon: Plug },
+  { id: 'projects', label: 'Projects', icon: FolderGit2 },
+] as const;
+const statuses: Record<Status, string> = {
+  running: 'Working', waiting: 'Needs input', review: 'Ready for review',
+  failed: 'Failed', stopped: 'Stopped', reviewed: 'Reviewed',
+};
+const needsAttention = (run: Run) => ['waiting', 'review', 'failed', 'stopped'].includes(run.status);
+const listings: Record<Agent, { setup: string; command: string }> = {
+  claude: { setup: 'Install Claude Code', command: 'claude auth login' },
+  codex: { setup: 'Install Codex CLI', command: 'codex login' },
+  gemini: { setup: 'Install Gemini CLI', command: 'npm run gemini:login' },
+};
+
+async function api<T>(path: string, body?: unknown, method?: string, signal?: AbortSignal): Promise<T> {
+  const response = await fetch('/api' + path, {
+    method: method ?? (body === undefined ? 'GET' : 'POST'),
+    signal,
+    headers: body !== undefined ? { 'Content-Type': 'application/json' } : undefined,
+    body: body === undefined ? undefined : JSON.stringify(body),
+  });
+  if (!response.ok) {
+    const value = await response.json().catch(() => ({})) as { error?: string };
+    throw new Error(value.error ?? 'Could not reach the local runner.');
+  }
+  return response.json() as Promise<T>;
+}
+
+function AgentIcon({ agent, small = false }: { agent: Agent; small?: boolean }) {
+  return <span className={`agent-icon ${agent} ${small ? 'small' : ''}`} aria-hidden="true">
+    {agent === 'claude' ? <span className="agent-sun">✳</span> : agent === 'codex' ? <Code2 /> : <span className="agent-star">✦</span>}
+  </span>;
+}
+
+function StatusChip({ status }: { status: Status }) {
+  return <span className={`status-chip ${status}`}><i />{statuses[status]}</span>;
+}
+
+function Empty({ inbox = false }: { inbox?: boolean }) {
+  const Icon = inbox ? Inbox : Clock;
+  return <div className="empty"><span className={`empty-icon ${inbox ? 'coral' : ''}`}><Icon size={23} /></span>
+    <strong>{inbox ? 'You’re all caught up' : 'No runs yet'}</strong>
+    <p>{inbox ? 'Questions and results will appear here.' : 'Start a run to see its progress and results here.'}</p>
+  </div>;
+}
+
+function RunRows({ runs, open, data, inbox = false, compact = false }: {
+  runs: Run[]; open: (run: Run) => void; data: State; inbox?: boolean; compact?: boolean;
+}) {
+  if (!runs.length) return <Empty inbox={inbox} />;
+  return <div className={compact ? "run-list compact" : "run-list"}>{runs.map(run => <button className="run-row" key={run.id} onClick={() => open(run)}>
+    {compact ? <i className={`run-diamond ${run.status}`} aria-hidden="true" /> : <AgentIcon agent={run.agent} small />}
+    <span className="run-text"><strong>{run.title}</strong>
+      {!compact && <small>{names[run.agent]} · {data.projects.find(project => project.id === run.projectId)?.name ?? 'Project'}</small>}
+    </span>
+    <StatusChip status={run.status} />{!compact && <ArrowRight size={16} className="run-arrow" />}
+  </button>)}</div>;
+}
+
+function RepositoryPathField() {
+  const id = useId();
+  const input = useRef<HTMLInputElement>(null);
+  const browseButton = useRef<HTMLButtonElement>(null);
+  const pickerRequest = useRef<AbortController>(undefined);
+  const completionRequest = useRef<AbortController>(undefined);
+  const [path, setPath] = useState(defaultRepositoryPath);
+  const [menuOpen, setMenuOpen] = useState(false);
+  const [active, setActive] = useState(-1);
+  const [result, setResult] = useState<{ query: string; folders: FolderSuggestion[] }>();
+  const [choosing, setChoosing] = useState(false);
+  const [error, setError] = useState('');
+  const options = result?.query === path ? result.folders : [];
+  const expanded = menuOpen && options.length > 0;
+
+  async function complete(query: string, signal: AbortSignal) {
+    return api<FolderSuggestion[]>('/project-folders?path=' + encodeURIComponent(query), undefined, undefined, signal);
+  }
+
+  useEffect(() => {
+    if (!menuOpen || !path || choosing) return;
+    const controller = new AbortController();
+    const timer = window.setTimeout(() => {
+      void complete(path, controller.signal).then(folders => setResult({ query: path, folders })).catch(() => {});
+    }, 85);
+    return () => { window.clearTimeout(timer); controller.abort(); };
+  }, [path, menuOpen, choosing]);
+  useEffect(() => () => {
+    pickerRequest.current?.abort();
+    completionRequest.current?.abort();
+  }, []);
+
+  function apply(value: string) {
+    setPath(value);
+    setActive(-1);
+    setMenuOpen(true);
+    requestAnimationFrame(() => input.current?.setSelectionRange(value.length, value.length));
+  }
+
+  function finishTab(folders: FolderSuggestion[]) {
+    if (!folders.length) { browseButton.current?.focus(); return; }
+    if (active >= 0 && folders[active]) { apply(folders[active].path); return; }
+    if (folders.length === 1) { apply(folders[0].path); return; }
+    let prefix = folders[0].path;
+    for (const folder of folders.slice(1)) {
+      while (prefix && !folder.path.toLowerCase().startsWith(prefix.toLowerCase())) prefix = prefix.slice(0, -1);
+    }
+    if (prefix.length > path.length) apply(prefix);
+    else { setMenuOpen(true); setActive(0); }
+  }
+
+  function handleKey(event: KeyboardEvent<HTMLInputElement>) {
+    if (event.key === 'Escape' && expanded) {
+      event.preventDefault();
+      setMenuOpen(false);
+      setActive(-1);
+    } else if ((event.key === 'ArrowDown' || event.key === 'ArrowUp') && options.length) {
+      event.preventDefault();
+      setMenuOpen(true);
+      const step = event.key === 'ArrowDown' ? 1 : -1;
+      setActive(index => index < 0 ? (step === 1 ? 0 : options.length - 1) : (index + step + options.length) % options.length);
+    } else if (event.key === 'Enter' && expanded && active >= 0 && options[active]) {
+      event.preventDefault();
+      apply(options[active].path);
+    } else if (event.key === 'Tab' && !event.shiftKey && path && (active >= 0 || !path.endsWith('/'))) {
+      if (result?.query === path && !options.length) return;
+      event.preventDefault();
+      if (result?.query === path) { finishTab(options); return; }
+      completionRequest.current?.abort();
+      const controller = new AbortController();
+      completionRequest.current = controller;
+      void complete(path, controller.signal).then(folders => {
+        if (controller.signal.aborted || document.activeElement !== input.current) return;
+        setResult({ query: path, folders });
+        finishTab(folders);
+      }).catch(() => { if (!controller.signal.aborted) browseButton.current?.focus(); });
+    }
+  }
+
+  async function chooseFolder() {
+    const controller = new AbortController();
+    pickerRequest.current = controller;
+    setMenuOpen(false);
+    setActive(-1);
+    setChoosing(true);
+    setError('');
+    try {
+      const { path: selected } = await api<{ path: string | null }>('/project-folders/choose', {}, undefined, controller.signal);
+      if (selected) setPath(selected);
+    } catch (error) {
+      if (!controller.signal.aborted) setError((error as Error).message);
+    } finally {
+      if (!controller.signal.aborted) setChoosing(false);
+    }
+  }
+
+  useEffect(() => {
+    if (expanded && active >= 0) document.getElementById(`${id}-folder-${active}`)?.scrollIntoView({ block: 'nearest' });
+  }, [active, expanded, id]);
+
+  return <div className="repository-field">
+    <label htmlFor={`${id}-path`}>Repository path</label>
+    <div className="repository-controls">
+      <input id={`${id}-path`} ref={input} name="path" role="combobox" autoComplete="off" autoFocus required
+        aria-autocomplete="list" aria-expanded={expanded} aria-controls={expanded ? `${id}-folders` : undefined}
+        aria-activedescendant={expanded && options[active] ? `${id}-folder-${active}` : undefined}
+        value={path} onFocus={() => setMenuOpen(true)} onBlur={() => { setMenuOpen(false); setActive(-1); }}
+        onChange={event => {
+          completionRequest.current?.abort();
+          setPath(event.target.value);
+          setMenuOpen(true);
+          setActive(-1);
+        }} onKeyDown={handleKey} />
+      <button ref={browseButton} className="secondary" type="button" disabled={choosing} onClick={() => void chooseFolder()}>
+        {choosing ? <LoaderCircle size={17} className="spin" /> : <FolderOpen size={17} />}
+        {choosing ? 'Opening…' : 'Choose folder…'}
+      </button>
+    </div>
+    {expanded && <ul id={`${id}-folders`} className="folder-suggestions" role="listbox" aria-label="Folder suggestions">
+      {options.map((folder, index) => <li key={folder.path} id={`${id}-folder-${index}`} role="option" aria-selected={active === index}
+        onMouseDown={event => event.preventDefault()} onClick={() => apply(folder.path)}>
+        <FolderOpen size={15} aria-hidden="true" /><span>{folder.name}/</span>
+      </li>)}
+    </ul>}
+    <p className="muted folder-hint">Type a folder name and press <kbd>Tab</kbd> to complete it.</p>
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
+}
+
+function RunRepositoryField({ projects }: { projects: Project[] }) {
+  const [repositories, setRepositories] = useState<RepositoryChoice[]>();
+  const [manualPath, setManualPath] = useState(false);
+  const [error, setError] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<RepositoryChoice[]>('/repositories', undefined, undefined, controller.signal)
+      .then(setRepositories)
+      .catch((error: Error) => { if (!controller.signal.aborted) setError(error.message); });
+    return () => controller.abort();
+  }, []);
+
+  const discovered = repositories ?? [];
+  const saved = projects.filter(project => !discovered.some(repo => repo.path === project.path));
+  if (manualPath) return <div className="run-repository">
+    <RepositoryPathField />
+    <button type="button" className="text-button repository-mode" onClick={() => setManualPath(false)}>Back to repository list</button>
+  </div>;
+  return <div className="run-repository">
+    <label htmlFor="run-repository">Repository</label>
+    <div className="repository-controls">
+      <select id="run-repository" name="path" defaultValue="" required>
+        <option value="" disabled>{!repositories && !error ? 'Looking in Desktop/code…' : 'Choose a Git repository'}</option>
+        {!!discovered.length && <optgroup label="Desktop/code">
+          {discovered.map(repo => {
+            const separator = repo.label.lastIndexOf('/');
+            const name = repo.label.slice(separator + 1);
+            const parent = separator > 0 ? repo.label.slice(0, separator) : '';
+            return <option key={repo.path} value={repo.path}>{parent ? name + ' · ' + parent : name}</option>;
+          })}
+        </optgroup>}
+        {!!saved.length && <optgroup label="Saved projects">
+          {saved.map(project => <option key={project.id} value={project.path}>{project.name}</option>)}
+        </optgroup>}
+      </select>
+      <button type="button" className="secondary" onClick={() => setManualPath(true)}><FolderOpen size={17} /> Other folder…</button>
+    </div>
+    {error ? <p className="muted folder-hint" role="status">{error} You can still choose another folder.</p>
+      : repositories?.length === 0 && <p className="muted folder-hint">No Git repositories found in ~/Desktop/code/.</p>}
+  </div>;
+}
+
+function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+  const ref = useRef<HTMLDialogElement>(null);
+  useEffect(() => { ref.current?.showModal(); }, []);
+  return <dialog ref={ref} onCancel={event => { event.preventDefault(); onClose(); }}
+    onClick={event => { if (event.target === event.currentTarget) onClose(); }} aria-labelledby="dialog-title">
+    <section className="modal-inner">
+      <div className="modal-head"><h2 id="dialog-title">{title}</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X size={20} /></button></div>
+      {children}
+    </section>
+  </dialog>;
+}
+
+function RunDetail({ run, revision, tab, setTab, refresh }: {
+  run: Run; revision: number; tab: ActivityTab; setTab: (tab: ActivityTab) => void; refresh: () => Promise<void>;
+}) {
+  const [entries, setEntries] = useState<Log[]>([]);
+  const [diff, setDiff] = useState<Diff>();
+  const [followup, setFollowup] = useState(run.queued ?? '');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [diffError, setDiffError] = useState('');
+  const cursor = useRef(0);
+  const timeline = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  useEffect(() => {
+    let disposed = false;
+    async function read() {
+      try {
+        let batch: Log[];
+        do {
+          batch = await api<Log[]>(`/runs/${run.id}/logs?after=${cursor.current}`);
+          if (disposed) break;
+          if (batch.length) {
+            const fresh = batch.filter(entry => entry.id > cursor.current);
+            cursor.current = Math.max(cursor.current, batch[batch.length - 1].id);
+            setEntries(previous => [...previous, ...fresh].slice(-600));
+          }
+        } while (batch.length === 250);
+      } catch (err) { if (!disposed) setError((err as Error).message); }
+    }
+    void read();
+    return () => { disposed = true; };
+  }, [run.id, revision]);
+
+  async function loadDiff() {
+    setDiffError('');
+    try { setDiff(await api<Diff>(`/runs/${run.id}/diff`)); }
+    catch (err) { setDiffError((err as Error).message); }
+  }
+  useEffect(() => {
+    if (tab === 'diff') void loadDiff();
+  }, [tab]);
+  useEffect(() => {
+    if (timeline.current && followLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+  }, [entries, tab]);
+
+  async function act(action: string, body: object = {}) {
+    setBusy(true);
+    setError('');
+    try {
+      await api(`/runs/${run.id}/${action}`, body);
+      if (action === 'follow-up' || action === 'redirect') setFollowup('');
+      await refresh();
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  const grouped: Log[] = [];
+  for (const entry of entries) {
+    const last = grouped.at(-1);
+    if (run.agent === 'gemini' && entry.kind === 'agent' && last?.kind === 'agent') {
+      grouped[grouped.length - 1] = { ...last, text: last.text + entry.text };
+    } else grouped.push(entry);
+  }
+  return <div className="run-detail">
+    <div className="task-bar">
+      <strong title={run.title}><i className={`run-diamond ${run.status}`} />{run.title}</strong>
+      <div className="tabs" aria-label="Run view">
+        <button type="button" aria-pressed={tab === 'activity'} onClick={() => setTab('activity')}><Activity size={15} /> Activity</button>
+        <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab('diff')}><GitPullRequest size={15} /> Diff</button>
+      </div>
+    </div>
+    {tab === 'activity' ? <div className="timeline" ref={timeline} aria-label="Run activity" tabIndex={0}
+      onScroll={event => {
+        const node = event.currentTarget;
+        followLatest.current = node.scrollHeight - node.scrollTop - node.clientHeight < 54;
+      }}>
+        {!grouped.length && <p className="muted">Waiting for the agent’s first update…</p>}
+        {grouped.map(entry => <article key={entry.id} className={`event ${entry.kind}`}>
+          <span className="event-label">{entry.kind === 'user' ? 'You' : entry.kind === 'agent' ? names[run.agent] : entry.kind === 'tool' ? 'Tool' : 'Runner'}</span>
+          <p>{entry.text.replace(/\bNEEDS_INPUT\s*:\s*/i, '')}</p>
+        </article>)}
+      </div> : <div className="diff-panel">
+        <div className="diff-header"><div><strong>Working tree changes</strong><small title={run.worktree}>{run.worktree}</small></div>
+          <button className="secondary" onClick={() => void loadDiff()}><RefreshCw size={15} /> Refresh</button></div>
+        {diffError && <p role="alert" className="error">{diffError}</p>}
+        {!diff && !diffError && <p className="muted">Loading diff…</p>}
+        {diff && !diff.patch && <p className="muted">No file changes in this run.</p>}
+        {diff?.patch && <pre className="patch">{diff.patch.split('\n').map((line, index) => <span key={index}
+          className={line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''}>{line || ' '}{'\n'}</span>)}</pre>}
+        {diff?.truncated && <p className="muted">This preview is trimmed. The full changes are in the run’s worktree.</p>}
+      </div>}
+      <form className="composer" onSubmit={event => { event.preventDefault(); if (followup.trim()) void act('follow-up', { prompt: followup }); }}>
+        {error && <p role="alert" className="error">{error}</p>}
+        {run.queued && <p className="queued"><Clock size={14} /> Follow-up queued · {run.queued}</p>}
+        <label className="sr-only" htmlFor="followup">Send a follow-up</label>
+        <div className="composer-controls">
+          <textarea id="followup" value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
+            placeholder={run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
+            onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) event.currentTarget.form?.requestSubmit(); }} />
+          <button className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
+          {run.status === 'running' && <button type="button" className="secondary stop-button" disabled={busy} onClick={() => void act('stop')} aria-label="Stop run"><Square size={13} /> Stop</button>}
+        </div>
+        {run.status === 'running' && run.sessionId && followup.trim() && <button type="button" className="text-button composer-extra"
+          disabled={busy} onClick={() => void act('redirect', { prompt: followup })}>Interrupt and steer</button>}
+        {needsAttention(run) && <button type="button" className="text-button composer-extra"
+          disabled={busy} onClick={() => void act('review')}><Check size={16} /> Mark reviewed</button>}
+      </form>
+  </div>;
+}
+
+function App() {
+  const [data, setData] = useState<State>();
+  const [page, setPage] = useState<Page>('overview');
+  const [selection, setSelection] = useState<Selection>();
+  const [dialog, setDialog] = useState<Dialog>();
+  const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [loadError, setLoadError] = useState('');
+  const [revision, setRevision] = useState(0);
+  const refreshing = useRef(false);
+  const pending = useRef(false);
+  const activityBox = useRef<HTMLElement>(null);
+
+  async function refresh() {
+    if (refreshing.current) { pending.current = true; return; }
+    refreshing.current = true;
+    try {
+      do {
+        pending.current = false;
+        setData(await api<State>('/state'));
+        setLoadError('');
+        setRevision(previous => previous + 1);
+      } while (pending.current);
+    } catch (err) { setLoadError((err as Error).message); }
+    finally { refreshing.current = false; }
+  }
+  useEffect(() => {
+    void refresh();
+    const stream = new EventSource('/api/events');
+    stream.addEventListener('update', () => void refresh());
+    const timer = window.setInterval(() => void refresh(), 45_000);
+    return () => { stream.close(); clearInterval(timer); };
+  }, []);
+
+  const attention = data?.runs.filter(needsAttention) ?? [];
+  const selected = data?.runs.find(run => run.id === selection?.runId);
+  const readyForReview = selected?.status === 'review' ? selected : attention.find(run => run.status === 'review');
+
+  function go(next: Page) { setPage(next); setError(''); }
+  function showActivity(next: Selection) {
+    setPage('overview');
+    setSelection(next);
+    if (window.matchMedia('(max-width: 790px)').matches) {
+      requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'nearest' }));
+    }
+  }
+  function openRun(run: Run, tab: ActivityTab = 'activity') {
+    showActivity({ agent: run.agent, runId: run.id, tab });
+  }
+  function openAgent(agent: Agent) {
+    const runs = data?.runs.filter(run => run.agent === agent) ?? [];
+    const latest = runs.find(run => run.status === 'running') ?? runs[0];
+    showActivity({ agent, runId: latest?.id, tab: 'activity' });
+  }
+  function showDialog(name: Dialog) { setError(''); setDialog(name); }
+  function newRun(agent?: Agent) {
+    setChosenAgent(agent ?? agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
+    showDialog('run');
+  }
+
+  async function submit(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    const form = new FormData(event.currentTarget);
+    setBusy(true);
+    setError('');
+    try {
+      if (dialog === 'project') {
+        await api('/projects', { path: form.get('path'), name: form.get('name') });
+        await refresh();
+        setDialog(undefined);
+      } else if (dialog === 'mcp') {
+        await api('/mcps', { name: form.get('name'), url: form.get('url'), tokenEnv: form.get('tokenEnv') });
+        await refresh();
+        setDialog(undefined);
+      } else {
+        const run = await api<Run>('/runs', { agent: chosenAgent, repositoryPath: form.get('path'), task: form.get('task'), mcpIds: form.getAll('mcps') });
+        await refresh();
+        setDialog(undefined);
+        openRun(run);
+      }
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+  async function checkAgents() {
+    setBusy(true);
+    setError('');
+    try { await api('/providers/refresh', {}); await refresh(); }
+    catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  return <div className="app">
+    <header className="topbar">
+      <nav aria-label="Main navigation">{nav.map(({ id, label, icon: Icon }) => <button key={id}
+        className={page === id ? 'current' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
+        <Icon size={18} /><span>{label}</span>{id === 'inbox' && attention.length > 0 && <span className="nav-count">{attention.length}</span>}
+      </button>)}</nav>
+      <button className="primary new-run" disabled={!data} onClick={() => newRun()}><Plus size={19} /> New run</button>
+    </header>
+    <main className={page === 'overview' ? 'main-overview' : 'main-subpage'}>
+      <div className={page === 'overview' ? 'content overview-content' : 'content subpage-content'}>
+        {loadError && <p role="alert" className="error page-error">{loadError} <button onClick={() => void refresh()}>Retry</button></p>}
+        {!data && !loadError && <div className="loading"><LoaderCircle className="spin" size={22} /> Connecting to your local runner…</div>}
+        {data && page === 'overview' ? <>
+            <div className="dashboard-grid">
+              <section className="panel agent-panel" aria-label="Agents">
+                <div className="panel-head"><div><Users size={19} /><h2>Agents</h2></div>
+                  <button className="icon-button" aria-label="Refresh agent status" title="Refresh agent status" disabled={busy} onClick={() => void checkAgents()}>
+                    <RefreshCw size={16} className={busy ? 'spin' : ''} />
+                  </button>
+                </div>
+                <div className="agent-roster">{agents.map(agent => {
+                  const availability = data.providers[agent];
+                  const count = data.runs.filter(run => run.agent === agent && run.status === 'running').length;
+                  const label = count ? (count === 1 ? 'Working' : `${count} working`) : !availability.installed ? 'Unavailable'
+                    : availability.auth === 'sign-in-required' ? 'Sign in' : availability.auth === 'signed-in' ? 'Ready' : 'Idle';
+                  return <button type="button" key={agent} className="agent-row" aria-pressed={selection?.agent === agent}
+                    aria-label={`Open ${names[agent]} activity`} onClick={() => openAgent(agent)}>
+                    <AgentIcon agent={agent} /><strong>{names[agent]}</strong>
+                    <span className={`agent-state ${count ? 'running' : label === 'Ready' ? 'review' : ''}`}>
+                      <i />{label}
+                    </span>
+                  </button>;
+                })}</div>
+              </section>
+
+              <section className="panel activity-panel" ref={activityBox} aria-label="Agent activity">
+                <div className="panel-head activity-head">
+                  <div>{selection ? <AgentIcon agent={selection.agent} small /> : <Activity size={19} />}
+                    <h2>{selection ? names[selection.agent] : 'Activity'}</h2>
+                    {selected && <StatusChip status={selected.status} />}
+                  </div>
+                  {selection && <button className="icon-button" aria-label="Close agent activity" onClick={() => setSelection(undefined)}><X size={19} /></button>}
+                </div>
+                {selected && selection ? <RunDetail key={selected.id} run={selected} revision={revision} tab={selection.tab} refresh={refresh}
+                  setTab={tab => setSelection({ ...selection, tab })} /> : <div className="empty activity-empty">
+                    {selection ? <>
+                      <AgentIcon agent={selection.agent} />
+                      <strong>No runs for {names[selection.agent]} yet</strong>
+                      {!data.providers[selection.agent].installed || data.providers[selection.agent].auth === 'sign-in-required'
+                        ? <p>{!data.providers[selection.agent].installed ? listings[selection.agent].setup : <>Sign in with <code>{listings[selection.agent].command}</code></>} and refresh agent status.</p>
+                        : <button className="secondary" onClick={() => newRun(selection.agent)}><Plus size={16} /> Start a run</button>}
+                    </> : <>
+                      <span className="empty-icon"><Activity size={22} /></span>
+                      <strong>Select an agent</strong><p>Open its activity, send a follow-up, or stop a run.</p>
+                    </>}
+                </div>}
+              </section>
+
+              <section className="panel inbox-panel" aria-label="Inbox">
+                <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{attention.length > 0 && <span className="nav-count">{attention.length}</span>}</div>
+                  {attention.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
+                </div>
+                <div className="inbox-body"><RunRows runs={attention.slice(0, 4)} open={openRun} data={data} inbox compact /></div>
+                {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openRun(readyForReview, 'diff')}>
+                  <GitPullRequest size={18} /> Review diff <ChevronRight size={17} />
+                </button></div>}
+              </section>
+            </div>
+          </> : data && (page === 'inbox' || page === 'runs') ? <>
+            <div className="page-heading"><div><h1>{page === 'inbox' ? 'Inbox' : 'Runs'}</h1><p>{page === 'inbox' ? 'Answer questions, investigate failures, and review results.' : 'Follow your agents from the first prompt to the final diff.'}</p></div></div>
+            <section className="panel"><RunRows runs={page === 'inbox' ? attention : data.runs} open={openRun} data={data} inbox={page === 'inbox'} /></section>
+          </> : data && page === 'projects' ? <>
+            <div className="page-heading"><div><h1>Projects</h1><p>Local Git repositories available to your agents.</p></div>
+              <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>
+            <section className="panel">
+              {data.projects.length ? data.projects.map(project => <div className="resource-row" key={project.id}><FolderGit2 size={22} /><div><strong>{project.name}</strong><small>{project.path}</small></div></div>)
+                : <div className="empty"><span className="empty-icon"><FolderGit2 size={23} /></span><strong>No projects yet</strong><p>Add a Git repository to start a run.</p></div>}
+            </section>
+          </> : data && page === 'connections' ? <>
+            <div className="page-heading"><div><h1>MCP connections</h1><p>Add remote MCP servers once and choose which ones each run can use.</p></div>
+              <button className="secondary" onClick={() => showDialog('mcp')}><Plus size={17} /> Add connection</button></div>
+            <section className="panel">{data.mcps.length ? data.mcps.map(server => <div className="resource-row" key={server.id}><Plug size={22} /><div><strong>{server.name}</strong><small>{server.url}{server.tokenEnv ? ' · ' + server.tokenEnv : ''}</small></div>
+              <button className="icon-button" aria-label={`Remove ${server.name}`} onClick={async () => {
+                setError('');
+                try { await api('/mcps/' + server.id, undefined, 'DELETE'); await refresh(); }
+                catch (err) { setError((err as Error).message); }
+              }}><Trash2 size={17} /></button></div>)
+              : <div className="empty"><span className="empty-icon"><Plug size={23} /></span><strong>No connections yet</strong><p>Add a Streamable HTTP MCP endpoint to share it across agents.</p></div>}</section>
+          </> : null}
+        {error && !dialog && <p className="error" role="alert">{error}</p>}
+      </div>
+    </main>
+
+    {dialog && data && <Modal title={dialog === 'run' ? 'Start a run' : dialog === 'project' ? 'Add a project' : 'Add an MCP connection'}
+      onClose={() => { if (!busy) { setDialog(undefined); setError(''); } }}>
+      <form key={dialog} className="modal-form" onSubmit={submit}>
+        {dialog === 'project' ? <>
+          <RepositoryPathField />
+          <label>Display name <span className="muted">(optional)</span><input name="name" placeholder="My project" maxLength={80} /></label>
+          <p className="form-note"><FolderGit2 size={16} /> Runs start from the current commit in a separate worktree.</p>
+        </> : dialog === 'mcp' ? <>
+          <label>Connection name<input name="name" placeholder="jira" pattern="[a-zA-Z0-9][a-zA-Z0-9_\x2D]{0,63}" required autoFocus /></label>
+          <label>Streamable HTTP URL<input name="url" type="url" placeholder="https://example.com/mcp" required /></label>
+          <label>Bearer token environment variable <span className="muted">(optional)</span><input name="tokenEnv" placeholder="JIRA_MCP_TOKEN" /></label>
+          <p className="form-note"><Plug size={16} /> Save the variable name here. Set its value in the shell that starts the dashboard.</p>
+        </> : <>
+          <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
+            className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
+          <RunRepositoryField projects={data.projects} />
+          <label>Task<textarea name="task" rows={4} maxLength={16000} placeholder="Describe what the agent should do…" required autoFocus /></label>
+          {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
+          {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
+            <p className="form-note"><Terminal size={16} /> {data.providers[chosenAgent].installed ? <>Sign in with <code>{listings[chosenAgent].command}</code> and refresh agent status.</> : <>{listings[chosenAgent].setup}, then refresh agent status.</>}</p>}
+        </>}
+        {error && <p className="error" role="alert">{error}</p>}
+        <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={() => { setDialog(undefined); setError(''); }}>Cancel</button>
+          <button className="primary" type="submit" disabled={busy || (dialog === 'run' && (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
+            {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : <Plus size={17} />}
+            {dialog === 'run' ? 'Start run' : 'Add'}
+          </button></div>
+      </form>
+    </Modal>}
+  </div>;
+}
+
+createRoot(document.getElementById('root')!).render(<StrictMode><App /></StrictMode>);

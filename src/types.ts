@@ -1,0 +1,20 @@
+export const defaultRepositoryPath = '~/Desktop/code/';
+export type RepositoryChoice = { path: string; label: string };
+export type FolderSuggestion = { name: string; path: string };
+export const agents = ['claude', 'codex', 'gemini'] as const;
+export type Agent = typeof agents[number];
+export const names: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
+export type Status = 'running' | 'waiting' | 'review' | 'failed' | 'stopped' | 'reviewed';
+export type Project = { id: string; name: string; path: string };
+export type Mcp = { id: string; name: string; url: string; tokenEnv: string };
+export type Run = {
+  id: string; projectId: string; agent: Agent; title: string; task: string;
+  status: Status; updated: number; created: number; base: string; worktree: string;
+  sessionId: string | null; mcps: Mcp[]; queued: string | null;
+};
+export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system'; text: string; at: number };
+export type State = {
+  projects: Project[]; mcps: Mcp[]; runs: Run[];
+  providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
+};
+export type Diff = { status: string; patch: string; truncated: boolean };
