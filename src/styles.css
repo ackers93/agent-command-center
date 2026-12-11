@@ -392,3 +392,9 @@ legend { margin-bottom: 5px; }
 .session-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
 .agent-status-refresh { justify-self: end; margin-top: -6px; }
 @media (max-width: 790px) { .project-sessions { max-height: 310px; } }
+.native-badge { font-size: 12px; color: var(--muted); }
+.native-session-detail { padding: 12px; overflow: auto; min-height: 0; overflow-wrap: anywhere; }
+.native-session-detail h3 { margin: 0 0 5px; }
+.native-session-detail dl { margin: 12px 0; }
+.native-session-detail dt { color: var(--muted); }
+.native-session-detail dd { margin: 0 0 6px; font-family: ui-monospace, monospace; font-size: 12px; }

@@ -2,12 +2,12 @@ import { StrictMode, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Activity, Archive, ArchiveRestore, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
+  Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
   Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, Pencil, Plus, Plug, RefreshCw,
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
-import { agents, canBulkArchive, defaultRepositoryPath, names } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, Project, RepositoryChoice, Run, State, Status } from './types.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeSession, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -79,20 +79,21 @@ function RunRows({ runs, open, data, inbox = false, compact = false }: {
   </button>)}</div>;
 }
 
-function ProjectSessions({ projects, runs, selected, open, refresh }: {
-  projects: Project[]; runs: Run[]; selected?: Run; open: (run: Run) => void; refresh: () => Promise<void>;
+function ProjectSessions({ projects, sessions, selected, open, refresh, loading }: {
+  projects: Project[]; sessions: ProjectSession[]; selected?: ProjectSession;
+  open: (session: ProjectSession) => void; refresh: () => Promise<void>; loading?: boolean;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
   const [archiving, setArchiving] = useState<string>();
-  const [renameRun, setRenameRun] = useState<Run>();
+  const [renameRun, setRenameRun] = useState<ProjectSession>();
   const [error, setError] = useState('');
   const selectedProject = selected?.projectId;
   useEffect(() => {
     if (selectedProject) setExpanded(previous => ({ ...previous, [selectedProject]: true }));
   }, [selectedProject]);
 
-  const byProject = new Map<string, Run[]>();
-  for (const run of runs) {
+  const byProject = new Map<string, ProjectSession[]>();
+  for (const run of sessions) {
     const group = byProject.get(run.projectId) ?? [];
     group.push(run);
     byProject.set(run.projectId, group);
@@ -109,17 +110,20 @@ function ProjectSessions({ projects, runs, selected, open, refresh }: {
   }
 
   if (!projects.length) return <div className="empty">
-    <span className="empty-icon"><FolderGit2 size={22} /></span><strong>No projects yet</strong>
-    <p>Pick a repository in New run to start its session history.</p>
+    <span className="empty-icon"><FolderGit2 size={22} /></span>
+    <strong>{loading ? 'Looking for sessions…' : 'No projects yet'}</strong>
+    {!loading && <p>Pick a repository in New run to start its session history.</p>}
   </div>;
 
-  function sessionRow(run: Run) {
+  function sessionRow(run: ProjectSession) {
+    const native = isNativeSession(run);
     return <div className="session-list-row" key={run.id}>
       <button className="project-session" type="button" aria-current={selected?.id === run.id ? 'true' : undefined}
-        title={`${run.title} · ${names[run.agent]} · ${statuses[run.status]}`} onClick={() => open(run)}>
+        title={`${run.title} · ${names[run.agent]} · ${native ? 'Native session' : statuses[run.status]}`} onClick={() => open(run)}>
         <AgentIcon agent={run.agent} small />
         <span className="sr-only">{names[run.agent]}:</span><span className="session-name">{run.title}</span>
-        {!run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={statuses[run.status]} />}
+        {native ? <span className="native-badge">Native</span>
+          : !run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={statuses[run.status]} />}
       </button>
       <button className="icon-button" type="button" title="Rename session" aria-label={`Rename ${run.title}`} onClick={() => setRenameRun(run)}>
         <Pencil size={14} />
@@ -130,11 +134,11 @@ function ProjectSessions({ projects, runs, selected, open, refresh }: {
   return <div className="project-sessions">
     {error && <p className="error" role="alert">{error}</p>}
     {projects.map((project, index) => {
-      const sessions = byProject.get(project.id) ?? [];
+      const sessions = (byProject.get(project.id) ?? []).sort((a, b) => b.updated - a.updated);
       const active = sessions.filter(run => !run.archivedAt);
       const archived = sessions.filter(run => run.archivedAt);
       const isOpen = expanded[project.id] ?? (index === 0 && !selectedProject);
-      const bulk = active.filter(canBulkArchive).length;
+      const bulk = active.filter(session => !isNativeSession(session) && canBulkArchive(session)).length;
       return <div className="project-group" key={project.id}>
         <button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
           title={project.path} onClick={() => setExpanded(previous => ({ ...previous, [project.id]: !isOpen }))}>
@@ -339,7 +343,7 @@ function Modal({ title, onClose, children }: { title: string; onClose: () => voi
   </dialog>;
 }
 
-function RenameSessionDialog({ run, close, refresh }: { run: Run; close: () => void; refresh: () => Promise<void> }) {
+function RenameSessionDialog({ run, close, refresh }: { run: ProjectSession; close: () => void; refresh: () => Promise<void> }) {
   const [title, setTitle] = useState(run.title);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
@@ -349,7 +353,8 @@ function RenameSessionDialog({ run, close, refresh }: { run: Run; close: () => v
     setBusy(true);
     setError('');
     try {
-      await api('/runs/' + run.id, { title }, 'PATCH');
+      const path = isNativeSession(run) ? '/native-sessions/' : '/runs/';
+      await api(path + encodeURIComponent(run.id), { title }, 'PATCH');
       await refresh();
       close();
     } catch (error) { setError((error as Error).message); }
@@ -369,6 +374,29 @@ function RenameSessionDialog({ run, close, refresh }: { run: Run; close: () => v
       </div>
     </form>
   </Modal>;
+}
+
+function NativeSessionDetail({ session, project }: { session: NativeSession; project?: Project }) {
+  const [copied, setCopied] = useState(false);
+  const [error, setError] = useState('');
+  const label = session.agent === 'claude' ? 'Claude Code' : 'Codex';
+  const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
+  const resume = session.agent === 'claude' ? 'claude --resume ' : 'codex resume ';
+  async function copy() {
+    try {
+      await navigator.clipboard.writeText('cd ' + quote(session.cwd) + ' && ' + resume + quote(session.sessionId));
+      setCopied(true);
+    } catch { setError('Could not copy the resume command.'); }
+  }
+  return <div className="native-session-detail">
+    <h3>{session.title}</h3>
+    <p className="muted">Started in {label} · {session.updated ? new Date(session.updated).toLocaleString() : 'No date'}</p>
+    <dl><dt>Repository</dt><dd>{project?.path ?? session.cwd}</dd>
+      {project?.path !== session.cwd && <><dt>Session folder</dt><dd>{session.cwd}</dd></>}
+    </dl>
+    <button className="secondary" onClick={() => void copy()}><Copy size={16} /> {copied ? 'Copied' : 'Copy resume command'}</button>
+    {error && <p className="error" role="alert">{error}</p>}
+  </div>;
 }
 
 function RunDetail({ run, revision, tab, setTab, refresh }: {
@@ -528,6 +556,8 @@ function App() {
 
   const attention = data?.runs.filter(needsAttention) ?? [];
   const selected = data?.runs.find(run => run.id === selection?.runId);
+  const selectedNative = data?.nativeSessions?.find(session => session.id === selection?.runId);
+  const projectSessions: ProjectSession[] = [...data?.runs ?? [], ...data?.nativeSessions ?? []];
   const readyForReview = selected?.status === 'review' ? selected : attention.find(run => run.status === 'review');
 
   function go(next: Page) { setPage(next); setError(''); }
@@ -538,7 +568,7 @@ function App() {
       requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'nearest' }));
     }
   }
-  function openRun(run: Run, tab: ActivityTab = 'activity') {
+  function openRun(run: ProjectSession, tab: ActivityTab = 'activity') {
     showActivity({ agent: run.agent, runId: run.id, tab });
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
@@ -596,7 +626,7 @@ function App() {
                 <div className="panel-head"><div><FolderGit2 size={19} /><h2>Projects</h2></div>
                   <button className="icon-button" aria-label="Add project" title="Add project" onClick={() => showDialog('project')}><Plus size={17} /></button>
                 </div>
-                <ProjectSessions projects={data.projects} runs={data.runs} selected={selected} open={openRun} refresh={refresh} />
+                <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />
               </section>
 
               <section className="panel activity-panel" ref={activityBox} aria-label="Agent activity">
@@ -608,7 +638,9 @@ function App() {
                   {selection && <button className="icon-button" aria-label="Close agent activity" onClick={() => setSelection(undefined)}><X size={19} /></button>}
                 </div>
                 {selected && selection ? <RunDetail key={selected.id} run={selected} revision={revision} tab={selection.tab} refresh={refresh}
-                  setTab={tab => setSelection({ ...selection, tab })} /> : <div className="empty activity-empty">
+                  setTab={tab => setSelection({ ...selection, tab })} /> : selectedNative
+                    ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} project={data.projects.find(project => project.id === selectedNative.projectId)} />
+                    : <div className="empty activity-empty">
                     <span className="empty-icon"><Activity size={22} /></span>
                     <strong>Select a session</strong><p>Expand a project to see its agent sessions.</p>
                 </div>}
@@ -627,7 +659,7 @@ function App() {
           </> : data && (page === 'inbox' || page === 'runs') ? <>
             <div className="page-heading"><div><h1>{page === 'inbox' ? 'Inbox' : 'Sessions'}</h1><p>{page === 'inbox' ? 'Answer questions, investigate failures, and review results.' : 'Open and archived sessions by repository.'}</p></div></div>
             <section className="panel">{page === 'inbox' ? <RunRows runs={attention} open={openRun} data={data} inbox />
-              : <ProjectSessions projects={data.projects} runs={data.runs} selected={selected} open={openRun} refresh={refresh} />}</section>
+              : <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />}</section>
           </> : data && page === 'projects' ? <>
             <div className="page-heading"><div><h1>Projects</h1><p>Local Git repositories available to your agents.</p></div>
               <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>

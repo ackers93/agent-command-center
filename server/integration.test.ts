@@ -1,7 +1,7 @@
 import assert from 'node:assert/strict';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { once } from 'node:events';
-import { appendFile, mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'node:fs/promises';
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -26,7 +26,18 @@ if (name === 'codex' && args[0] === 'app-server') {
     const request = JSON.parse(line);
     if (request.method === 'initialize') return print({ id: request.id, result: {} });
     if (request.method === 'initialized') return;
-    if (request.method !== 'thread/name/set' || request.params.threadId !== sid) {
+    const external = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
+    if (request.method === 'thread/list') {
+      const params = request.params;
+      const entries = params.archived ? [] : params.cursor
+        ? [{ id: sid, cwd: process.env.VILLAGE_NATIVE_CHECKOUT, preview: 'A session tracked by the dashboard' }]
+        : [{ id: external, cwd: process.env.VILLAGE_NATIVE_CHECKOUT, name: 'Outside Codex' }];
+      return print({ id: request.id, result: {
+        data: entries.map(entry => ({ ...entry, updatedAt: 1767225600 })),
+        nextCursor: !params.archived && !params.cursor ? 'next-page' : null,
+      } });
+    }
+    if (request.method !== 'thread/name/set' || ![sid, external].includes(request.params.threadId)) {
       return print({ id: request.id, error: { message: 'Unexpected rename request' } });
     }
     fs.appendFileSync(require('node:path').join(process.env.CODEX_HOME, 'session_index.jsonl'), JSON.stringify({
@@ -78,6 +89,7 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
   try {
     const bin = join(directory, 'bin');
     const project = join(directory, 'Workspace', 'repo');
+    const nativeCheckout = join(directory, '.external-worktree');
     const claudeHome = join(directory, 'claude');
     const claudeSessions = join(claudeHome, 'projects', '-fixture');
     const codexHome = join(directory, 'codex');
@@ -96,6 +108,13 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     await writeFile(join(project, 'README.md'), 'original\n');
     await execute('git', ['-C', project, 'add', 'README.md']);
     await execute('git', ['-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Initial']);
+    await execute('git', ['-C', project, 'worktree', 'add', '--detach', nativeCheckout, 'HEAD']);
+    const externalClaude = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
+    await writeFile(join(claudeSessions, externalClaude + '.jsonl'), [
+      { type: 'user', uuid: 'a94f7f16-cc91-4692-a651-13abec6611e2', sessionId: externalClaude,
+        timestamp: '2026-01-01T00:00:00.000Z', cwd: nativeCheckout, message: { role: 'user', content: 'Native Claude session' } },
+      { type: 'custom-title', sessionId: externalClaude, customTitle: 'Outside Claude' },
+    ].map(row => JSON.stringify(row)).join('\n') + '\n');
     const probe = createServer().listen(0, '127.0.0.1');
     await once(probe, 'listening');
     const address = probe.address();
@@ -105,7 +124,7 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     await once(probe, 'close');
 
     server = spawn(process.execPath, ['server/index.ts'], {
-      env: { ...process.env, PATH: bin + ':' + process.env.PATH, GEMINI_CLI_HOME: directory, CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: codexHome, VILLAGE_DATA_DIR: join(directory, 'data'), VILLAGE_PORT: String(port) },
+      env: { ...process.env, PATH: bin + ':' + process.env.PATH, GEMINI_CLI_HOME: directory, CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: codexHome, VILLAGE_NATIVE_CHECKOUT: nativeCheckout, VILLAGE_DATA_DIR: join(directory, 'data'), VILLAGE_PORT: String(port) },
       stdio: ['ignore', 'pipe', 'pipe'],
     });
     let errors = '';
@@ -143,7 +162,19 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
       { name: 'Project Beta', path: join(directory, 'Project Beta') + '/' },
     ]);
     assert.deepEqual(await discoverRepositories(directory), [{ path: project, label: 'Workspace/repo' }]);
-    assert.equal((await state()).projects.length, 0);
+    const listing = await eventually(async () => {
+      const value = await state();
+      return value.nativeSessions.some(session => session.title === 'Outside Claude')
+        && value.nativeSessions.some(session => session.title === 'Outside Codex') ? value : undefined;
+    });
+    const externalProject = listing.projects.find(project => project.id.startsWith('native-'));
+    assert.equal(externalProject?.path, await realpath(project));
+    assert.ok(listing.nativeSessions.every(session => session.projectId === externalProject?.id));
+    assert.ok(listing.nativeSessions.some(session => session.title === 'A session tracked by the dashboard'));
+    const outsideCodex = listing.nativeSessions.find(session => session.title === 'Outside Codex')!;
+    const renamed = await request<{ title: string }>('/native-sessions/' + encodeURIComponent(outsideCodex.id), { title: 'Renamed external session' }, 'PATCH');
+    assert.equal(renamed.title, 'Renamed external session');
+    assert.match(await readFile(join(codexHome, 'session_index.jsonl'), 'utf8'), /"thread_name":"Renamed external session"/);
     const mcp = await request<{ id: string }>('/mcps', { name: 'docs', url: 'https://example.com/mcp' });
     const start = (agent: Agent, task: string, projectId?: string) => request<Run>('/runs', {
       agent, ...(projectId ? { projectId } : { repositoryPath: project }), task, mcpIds: [mcp.id],
@@ -174,8 +205,12 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
       assert.equal((await find(run.id))?.status, 'reviewed');
     }
 
-    const saved = (await state()).projects;
+    const listingAfterRuns = await state();
+    const saved = listingAfterRuns.projects;
     assert.equal(saved.length, 1);
+    assert.equal(listingAfterRuns.nativeSessions.length, 2);
+    assert.ok(listingAfterRuns.nativeSessions.every(session => session.projectId === saved[0].id));
+    assert.ok(listingAfterRuns.nativeSessions.every(session => session.sessionId !== '6f302892-8cbe-4c7a-9d26-ae26a2984cf7'));
     const registered = await request<{ id: string }>('/projects', { path: project });
     assert.equal(registered.id, saved[0].id);
     const long = await start('codex', 'long turn', registered.id);

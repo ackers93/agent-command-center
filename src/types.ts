@@ -14,8 +14,15 @@ export type Run = {
   sessionId: string | null; mcps: Mcp[]; queued: string | null;
 };
 export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system'; text: string; at: number };
+export type NativeSession = {
+  id: string; projectId: string; agent: 'claude' | 'codex'; sessionId: string;
+  title: string; cwd: string; updated: number; archivedAt?: number; source: 'native';
+};
+export type ProjectSession = Run | NativeSession;
+export const isNativeSession = (session: ProjectSession): session is NativeSession => 'source' in session;
+
 export type State = {
-  projects: Project[]; mcps: Mcp[]; runs: Run[];
+  projects: Project[]; mcps: Mcp[]; runs: Run[]; nativeSessions: NativeSession[]; nativeSessionsLoading?: boolean;
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };

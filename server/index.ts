@@ -15,6 +15,7 @@ import { agents, canBulkArchive, type Diff, type Log, type Mcp, type Project, ty
 import { blocked, execute, findCli, interpret, invocation, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
+import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -96,6 +97,33 @@ const titleTimer = setInterval(() => {
   if (subscribers.size) syncNativeTitles(listRuns());
 }, titleInterval);
 titleTimer.unref();
+
+let nativeCatalog: Awaited<ReturnType<typeof loadNativeCatalog>> = [];
+let catalogCheck: Promise<void> | undefined;
+let catalogLoaded = false;
+let catalogRevision = 0;
+let lastCatalogCheck = 0;
+const catalogInterval = 12_000;
+function syncNativeCatalog(force = false) {
+  if (catalogCheck || (!force && Date.now() - lastCatalogCheck < catalogInterval)) return catalogCheck;
+  lastCatalogCheck = Date.now();
+  const revision = catalogRevision;
+  catalogCheck = loadNativeCatalog(nativeCatalog).then(next => {
+    if (revision !== catalogRevision || JSON.stringify(nativeCatalog) === JSON.stringify(next)) return;
+    nativeCatalog = next;
+    changed();
+  }).catch(error => console.error('Unable to read native sessions', error))
+    .finally(() => {
+      catalogCheck = undefined;
+      if (!catalogLoaded) {
+        catalogLoaded = true;
+        changed();
+      }
+    });
+  return catalogCheck;
+}
+const catalogTimer = setInterval(() => { if (subscribers.size) void syncNativeCatalog(); }, catalogInterval);
+catalogTimer.unref();
 
 function terminate(child: ChildProcess, signal: NodeJS.Signals) {
   if (!child.pid) return;
@@ -286,7 +314,8 @@ app.setErrorHandler((error, _req, reply) => {
 app.get('/api/state', () => {
   const runs = listRuns();
   syncNativeTitles(runs);
-  return { projects: listProjects(), mcps: listMcps(), runs, providers };
+  void syncNativeCatalog();
+  return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), mcps: listMcps(), runs, providers, nativeSessionsLoading: !catalogLoaded };
 });
 app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });
 app.get('/api/events', (req, reply) => {
@@ -440,6 +469,28 @@ app.get('/api/runs/:id/diff', async req => {
     throw new AppError(409, 'Git could not read this workspace. Check that its worktree still exists.');
   }
 });
+app.patch('/api/native-sessions/:id', async req => {
+  const id = z.string().min(1).max(200).parse((req.params as { id: string }).id);
+  const { title: name } = z.object({ title: z.string().trim().min(1).max(100) }).parse(req.body);
+  const title = name.replace(/\s+/g, ' ');
+  const { nativeSessions } = mergeNativeCatalog(nativeCatalog, listProjects(), listRuns());
+  const session = nativeSessions.find(candidate => candidate.id === id);
+  if (!session) throw new AppError(404, 'Native session not found.');
+  if (renaming.has(id)) throw new AppError(409, 'A rename is already in progress for this session.');
+  renaming.add(id);
+  try {
+    await writeNativeTitle(session, title);
+    catalogRevision++;
+    nativeCatalog = nativeCatalog.map(entry => entry.session.agent === session.agent && entry.session.sessionId === session.sessionId
+      ? { ...entry, session: { ...entry.session, title } } : entry);
+    changed();
+    return { ...session, title };
+  } catch (error) {
+    console.error('Unable to rename native session', error);
+    throw new AppError(502, 'The agent could not save the name. Check that the native session still exists and try again.');
+  } finally { renaming.delete(id); }
+});
+
 app.patch('/api/runs/:id', async req => {
   let run = getRun(idSchema.parse((req.params as { id: string }).id));
   const input = z.union([
@@ -548,6 +599,7 @@ if (existsSync(join(root, 'dist', 'index.html'))) await app.register(fastifyStat
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     clearInterval(titleTimer);
+    clearInterval(catalogTimer);
     for (const active of processes.values()) { active.interruption = 'stop'; terminate(active.child, 'SIGTERM'); }
     for (const subscriber of subscribers) subscriber.end();
     void app.close();
