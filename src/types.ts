@@ -23,6 +23,10 @@ export type NativeConversation = {
   older?: string;
 };
 export type NativeTurn = { id: string; status: 'running' | 'completed' | 'failed' | 'stopped'; error?: string };
+export type NativeLiveTurn = {
+  id: string; prompt: string; activity: string;
+  replies: { id: string; text: string }[];
+};
 export type ProjectSession = Run | NativeSession;
 export const isNativeSession = (session: ProjectSession): session is NativeSession => 'source' in session;
 

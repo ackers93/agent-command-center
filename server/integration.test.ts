@@ -7,7 +7,7 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeTurn, Run, State } from '../src/types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeLiveTurn, NativeTurn, Run, State } from '../src/types.ts';
 import { execute } from './providers.ts';
 import { discoverRepositories } from './project-folders.ts';
 
@@ -25,7 +25,18 @@ const externalClaudeId = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
 const externalCodexId = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
 const joinPath = require('node:path').join;
 const codexFollowup = process.env.CODEX_HOME && joinPath(process.env.CODEX_HOME, 'fixture-followup.json');
+const releasePath = agent => joinPath(process.env.VILLAGE_NATIVE_CHECKOUT, agent + '-release');
+const whenReleased = (agent, finish) => {
+  const timer = setInterval(() => {
+    if (!fs.existsSync(releasePath(agent))) return;
+    clearInterval(timer);
+    finish();
+  }, 35);
+  return timer;
+};
 if (name === 'codex' && args[0] === 'app-server') {
+  let turnCounter = 0;
+  let release;
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const request = JSON.parse(line);
     if (request.method === 'initialize') return print({ id: request.id, result: {} });
@@ -54,6 +65,40 @@ if (name === 'codex' && args[0] === 'app-server') {
         nextCursor: older ? null : 'older-turns',
       } });
     }
+    if (request.method === 'thread/resume' && request.params.threadId === external) {
+      if (request.params.cwd !== process.env.VILLAGE_NATIVE_CHECKOUT ||
+          process.cwd() !== fs.realpathSync(process.env.VILLAGE_NATIVE_CHECKOUT)) throw new Error('Wrong native workspace');
+      return print({ id: request.id, result: { thread: { id: external } } });
+    }
+    if (request.method === 'turn/start' && request.params.threadId === external) {
+      const turnId = 'turn-' + ++turnCounter;
+      const notify = (method, params) => print({ method, params: { threadId: external, turnId, ...params } });
+      const prompt = request.params.input[0].text;
+      print({ id: request.id, result: { turn: { id: turnId, status: 'inProgress' } } });
+      notify('turn/started', { turn: { id: turnId, status: 'inProgress' } });
+      if (prompt === 'wait for stop') return;
+      notify('item/started', { item: { type: 'commandExecution', id: 'tool-id', command: 'private command metadata' } });
+      setTimeout(() => {
+        notify('item/agentMessage/delta', { itemId: 'reply-id', delta: 'Reply in' });
+        notify('item/agentMessage/delta', { itemId: 'reply-id', delta: ' the original' });
+        release = whenReleased('codex', () => {
+          const text = 'Reply in the original codex chat';
+          fs.writeFileSync(codexFollowup, JSON.stringify([
+            { type: 'userMessage', content: [{ type: 'text', text: prompt }] }, { type: 'agentMessage', text },
+          ]));
+          notify('item/agentMessage/delta', { itemId: 'reply-id', delta: ' codex chat' });
+          notify('item/completed', { item: { type: 'agentMessage', id: 'reply-id', text } });
+          notify('turn/completed', { turn: { id: turnId, status: 'completed' } });
+        });
+      }, 200);
+      return;
+    }
+    if (request.method === 'turn/interrupt') {
+      clearInterval(release);
+      print({ id: request.id, result: {} });
+      print({ method: 'turn/completed', params: { threadId: external, turn: { id: request.params.turnId, status: 'interrupted' } } });
+      return;
+    }
     if (request.method !== 'thread/name/set' || ![sid, external].includes(request.params.threadId)) {
       return print({ id: request.id, error: { message: 'Unexpected rename request' } });
     }
@@ -80,26 +125,24 @@ if (name === 'codex' && args[0] === 'app-server') {
     print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
     respond({ stopReason: 'end_turn' });
   });
-} else if (args.includes(externalClaudeId) || args.includes(externalCodexId)) {
-  const sessionId = name === 'claude' ? externalClaudeId : externalCodexId;
-  const resume = name === 'claude' ? '--resume' : 'resume';
-  if (args[args.indexOf(resume) + (name === 'claude' ? 1 : 2)] !== sessionId) throw new Error('Incorrect native resume ID');
+} else if (name === 'claude' && args.includes(externalClaudeId)) {
+  const sessionId = externalClaudeId;
+  if (args[args.indexOf('--resume') + 1] !== sessionId || !args.includes('--include-partial-messages')) throw new Error('Incorrect native resume args');
   if (process.cwd() !== fs.realpathSync(process.env.VILLAGE_NATIVE_CHECKOUT)) throw new Error('Wrong native workspace');
-  if (name === 'claude') print({ type: 'system', subtype: 'init', session_id: sessionId });
-  else print({ type: 'thread.started', thread_id: sessionId });
+  print({ type: 'system', subtype: 'init', session_id: sessionId });
   let prompt = '';
   process.stdin.setEncoding('utf8').on('data', chunk => { prompt += chunk; });
   process.stdin.on('end', () => {
     if (prompt === 'wait for stop') return void setInterval(() => {}, 500);
-    const text = 'Reply in the original ' + name + ' chat';
-    if (name === 'codex') {
-      fs.writeFileSync(codexFollowup, JSON.stringify([
-        { type: 'userMessage', content: [{ type: 'text', text: prompt }] },
-        { type: 'agentMessage', text },
-      ]));
-      print({ type: 'turn.completed' });
-      return;
-    }
+    const stream = event => print({ type: 'stream_event', event });
+    const delta = text => stream({ type: 'content_block_delta', index: 0, delta: { type: 'text_delta', text } });
+    stream({ type: 'message_start' });
+    stream({ type: 'content_block_start', index: 1, content_block: { type: 'tool_use', name: 'Read' } });
+    setTimeout(() => {
+      delta('Reply in');
+      delta(' the original');
+      whenReleased('claude', () => {
+    const text = 'Reply in the original claude chat';
     const transcript = joinPath(process.env.CLAUDE_CONFIG_DIR, 'projects', '-fixture', sessionId + '.jsonl');
     const userId = require('node:crypto').randomUUID();
     function entry(type, uuid, parentUuid, content) {
@@ -110,7 +153,11 @@ if (name === 'codex' && args[0] === 'app-server') {
       entry('user', userId, 'a94f7f16-cc91-4692-a651-13abec6611e3', prompt),
       entry('assistant', require('node:crypto').randomUUID(), userId, [{ type: 'text', text }]),
     ].map(row => JSON.stringify(row)).join('\\n') + '\\n');
+    delta(' claude chat');
+    print({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
     print({ type: 'result', subtype: 'success', is_error: false });
+      });
+    }, 200);
   });
 } else {
 const prompt = args.at(-1).split('\\n\\nIf you')[0];
@@ -248,6 +295,19 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     for (const [agent, id] of [['claude', 'claude:' + externalClaude], ['codex', outsideCodex.id]]) {
       const message = '--Keep working in this conversation\nwith this second line.';
       const turn = await request<NativeTurn>(nativePath(id) + '/follow-up', { prompt: message });
+      const readFrame = (matches: (frame: NativeLiveTurn) => boolean) => eventually(async () => {
+        const result = await request<{ live?: NativeLiveTurn }>(nativePath(id) + '/live');
+        return result.live?.id === turn.id && matches(result.live) ? result.live : undefined;
+      });
+      const tools = await readFrame(frame => frame.activity === (agent === 'claude' ? 'Using Read' : 'Running a command'));
+      assert.equal(tools.prompt, message);
+      assert.ok(!JSON.stringify(tools).includes('private command metadata'));
+      const partial = await readFrame(frame => frame.replies.some(reply => reply.text === 'Reply in the original'));
+      assert.equal(partial.replies.length, 1);
+      assert.equal((await state()).nativeTurns?.[id].status, 'running');
+      await writeFile(join(nativeCheckout, agent + '-release'), '');
+      const complete = await readFrame(frame => frame.replies.some(reply => reply.text === 'Reply in the original ' + agent + ' chat'));
+      assert.equal(complete.replies.length, 1);
       await eventually(async () => {
         const value = (await state()).nativeTurns?.[id];
         return value?.id === turn.id && value.status !== 'running' ? value : undefined;

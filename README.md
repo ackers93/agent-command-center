@@ -67,7 +67,8 @@ folder and a command to resume the chat in its original agent.
 
 Use **Send** to continue an open native chat in its original working folder.
 The dashboard uses the installed agent and its existing sign-in, and the reply
-is saved in the same conversation. Wait for any turn already running in the
+streams into the chat while the agent works. The chat also shows tool activity
+as it happens. The reply is saved in the same conversation. Wait for any turn already running in the
 original app to finish before sending a follow-up here.
 
 Use the pencil beside a session to rename it. For linked Claude Code and Codex sessions, the

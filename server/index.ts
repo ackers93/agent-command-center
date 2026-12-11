@@ -11,12 +11,13 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, type Diff, type Log, type Mcp, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
-import { blocked, execute, findCli, interpret, invocation, nativeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
+import { agents, canBulkArchive, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
+import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
 import { readNativeConversation } from './native-conversation.ts';
+import { claudeOutput, streamCodexTurn, type NativeOutput } from './native-stream.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -50,6 +51,7 @@ type ActiveTurn = { child: ChildProcess; interruption: 'stop' | 'redirect' | nul
 const processes = new Map<string, ActiveTurn>();
 const preparing = new Set<string>();
 const nativeTurns = new Map<string, NativeTurn>();
+const liveTurns = new Map<string, NativeLiveTurn>();
 let providers = {} as State['providers'];
 
 function changed() {
@@ -481,6 +483,14 @@ function getNativeSession(id: string) {
 }
 
 const nativeId = z.object({ id: z.string().min(1).max(200) });
+app.get('/api/native-sessions/:id/live', async (req, reply) => {
+  const { id } = nativeId.parse(req.params);
+  const turn = nativeTurns.get(id);
+  if (!turn) getNativeSession(id);
+  reply.header('Cache-Control', 'no-store');
+  return { turn, live: liveTurns.get(id) };
+});
+
 app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
   const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
@@ -496,49 +506,81 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     }
     const executable = await findCli(session.agent);
     if (!executable) throw new AppError(503, 'Install the original agent’s CLI before continuing this chat.');
-    const { args, env } = nativeResume(session.agent, session.sessionId);
-    const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
-    const active: ActiveTurn = { child, interruption: null };
-    processes.set(id, active);
     const turn: NativeTurn = { id: randomUUID(), status: 'running' };
+    const live: NativeLiveTurn = { id: turn.id, prompt, activity: 'Resuming conversation…', replies: [] };
+    liveTurns.set(id, live);
     nativeTurns.set(id, turn);
     changed();
 
-    let resumed = false;
-    let failed = false;
+    const output: NativeOutput = {
+      text(key, text, replace) {
+        const entry = live.replies.find(item => item.id === key);
+        if (entry) entry.text = (replace ? text : entry.text + text).slice(0, 64_000);
+        else {
+          live.replies.push({ id: key, text: text.slice(0, 64_000) });
+          if (live.replies.length > 24) live.replies.shift();
+        }
+      },
+      activity(text) { live.activity = text; },
+    };
+
+    let active: ActiveTurn | undefined;
     let permissionDenied = false;
     let signInRequired = false;
+    function attach(child: ChildProcess, cancel?: () => void) {
+      active = { child, interruption: null, cancel };
+      processes.set(id, active);
+    }
     function inspect(text: string | undefined) {
       permissionDenied ||= blocked(text);
       signInRequired ||= /not logged in|not authenticated|please (?:log|sign) in|invalid api key|authentication required/i.test(text ?? '');
     }
-    createInterface({ input: child.stdout }).on('line', line => {
-      for (const event of interpret(session.agent, line)) {
-        if (event.sessionId && event.sessionId !== session.sessionId) {
-          failed = true;
-          terminate(child, 'SIGTERM');
-        }
-        resumed ||= event.sessionId === session.sessionId;
-        failed ||= !!event.failed;
-        permissionDenied ||= !!event.attention;
-        if (event.kind === 'system') inspect(event.text);
-      }
-    });
-    createInterface({ input: child.stderr }).on('line', inspect);
-    child.on('error', () => { failed = true; });
-    child.stdin.on('error', () => { failed = true; });
-    child.once('close', (code, signal) => {
+    function finish(failed: boolean) {
       processes.delete(id);
-      turn.status = active.interruption ? 'stopped' : failed || permissionDenied || code !== 0 || signal || !resumed ? 'failed' : 'completed';
+      turn.status = active?.interruption ? 'stopped' : failed || permissionDenied ? 'failed' : 'completed';
       if (turn.status === 'failed') {
         turn.error = signInRequired ? 'Sign in to the original agent and try again.'
           : permissionDenied ? 'The agent needs a tool permission. Open the chat in its original agent to continue.'
             : 'The agent could not finish this follow-up. Check the saved chat before retrying.';
       }
+      setTimeout(() => { if (liveTurns.get(id) === live) liveTurns.delete(id); }, 60_000).unref();
       changed();
       void syncNativeCatalog(true);
-    });
-    child.stdin.end(prompt);
+    }
+    if (session.agent === 'codex') {
+      const cancel = new AbortController();
+      void streamCodexTurn(session, executable, prompt, output, cancel.signal, child => attach(child, () => cancel.abort()))
+        .then(() => finish(false), error => { inspect((error as Error).message); finish(true); });
+    } else {
+      const { args, env } = nativeClaudeResume(session.sessionId);
+      const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+      attach(child);
+      let resumed = false;
+      let failed = false;
+      const readOutput = claudeOutput(output);
+      createInterface({ input: child.stdout }).on('line', line => {
+        for (const event of interpret('claude', line)) {
+          if (event.sessionId && event.sessionId !== session.sessionId) {
+            failed = true;
+            resumed = false;
+            terminate(child, 'SIGTERM');
+          }
+          if (event.sessionId === session.sessionId) {
+            resumed = true;
+            output.activity('Working…');
+          }
+          failed ||= !!event.failed;
+          permissionDenied ||= !!event.attention;
+          if (event.kind === 'system') inspect(event.text);
+        }
+        if (resumed) readOutput(line);
+      });
+      createInterface({ input: child.stderr }).on('line', inspect);
+      child.on('error', () => { failed = true; });
+      child.stdin.on('error', () => { failed = true; });
+      child.once('close', (code, signal) => finish(failed || code !== 0 || !!signal || !resumed));
+      child.stdin.end(prompt);
+    }
     return reply.code(202).send(turn);
   } finally {
     preparing.delete(id);
@@ -550,7 +592,8 @@ app.post('/api/native-sessions/:id/stop', async req => {
   const active = nativeTurns.get(id)?.status === 'running' && processes.get(id);
   if (!active) throw new AppError(409, 'This follow-up is no longer active.');
   active.interruption = 'stop';
-  terminate(active.child, 'SIGTERM');
+  if (active.cancel) active.cancel(id);
+  else terminate(active.child, 'SIGTERM');
   setTimeout(() => {
     if (processes.get(id) === active) terminate(active.child, 'SIGKILL');
   }, 5000).unref();

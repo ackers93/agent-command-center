@@ -7,7 +7,7 @@ import {
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeLiveTurn, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -401,17 +401,45 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
   const [stopping, setStopping] = useState(false);
   const [followupError, setFollowupError] = useState('');
   const [accepted, setAccepted] = useState<{ turn: NativeTurn; previousId?: string }>();
+  const [observed, setObserved] = useState<NativeTurn>();
+  const [live, setLive] = useState<NativeLiveTurn>();
+  const [savedTurn, setSavedTurn] = useState<string>();
   const request = useRef<AbortController>(undefined);
   const timeline = useRef<HTMLDivElement>(null);
   const scrollToLatest = useRef(false);
+  const followLive = useRef(true);
   const label = session.agent === 'claude' ? 'Claude Code' : 'Codex';
   const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
   const resume = session.agent === 'claude' ? 'claude --resume ' : 'codex resume ';
   const nativePath = '/native-sessions/' + encodeURIComponent(session.id);
   const path = nativePath + '/messages';
-  const turn = accepted && activeTurn?.id === accepted.previousId ? accepted.turn : activeTurn;
+  const currentTurn = accepted && activeTurn?.id === accepted.previousId ? accepted.turn : activeTurn;
+  const turn = observed?.id === currentTurn?.id && observed?.status !== 'running' ? observed ?? currentTurn : currentTurn;
   const running = turn?.status === 'running';
   const finishedTurn = turn && !running ? turn.id : undefined;
+  const preview = live?.id === turn?.id && live?.id !== savedTurn ? live : undefined;
+
+  useEffect(() => {
+    if (!currentTurn?.id || savedTurn === currentTurn.id) return;
+    const id = currentTurn.id;
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function receive() {
+      let keepReading = true;
+      try {
+        const state = await api<{ turn?: NativeTurn; live?: NativeLiveTurn }>(nativePath + '/live', undefined, undefined, controller.signal);
+        if (controller.signal.aborted || state.turn?.id !== id) return;
+        setLive(state.live);
+        setObserved(state.turn);
+        keepReading = state.turn.status === 'running';
+      } catch { /* A temporary connection error is retried while the chat is open. */ }
+      finally {
+        if (keepReading && !controller.signal.aborted) timer = setTimeout(receive, 180);
+      }
+    }
+    void receive();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [nativePath, currentTurn?.id, savedTurn]);
 
   async function read(before?: string) {
     request.current?.abort();
@@ -422,11 +450,12 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
     try {
       const page = await api<NativeConversation>(path + (before ? '?before=' + encodeURIComponent(before) : ''), undefined, undefined, controller.signal);
       if (!controller.signal.aborted) {
-        scrollToLatest.current = !before;
+        scrollToLatest.current = !before && (!finishedTurn || followLive.current);
         setConversation(current => ({
           older: page.older,
           messages: before ? [...page.messages, ...current?.messages ?? []] : page.messages,
         }));
+        if (!before) setSavedTurn(finishedTurn);
       }
     } catch (error) {
       if (!controller.signal.aborted) setError((error as Error).message);
@@ -435,13 +464,16 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
     }
   }
   useEffect(() => {
-    void read();
+    if (!running) void read();
     return () => request.current?.abort();
-  }, [path, revision, finishedTurn]);
+  }, [path, revision, running, finishedTurn]);
   useEffect(() => {
     if (timeline.current && scrollToLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
     scrollToLatest.current = false;
   }, [conversation]);
+  useEffect(() => {
+    if (preview && followLive.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+  }, [preview]);
   useEffect(() => { if (!running) setStopping(false); }, [running]);
 
   async function send(event: FormEvent<HTMLFormElement>) {
@@ -451,6 +483,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
     setFollowupError('');
     try {
       const turn = await api<NativeTurn>(nativePath + '/follow-up', { prompt: draft });
+      followLive.current = true;
       setAccepted({ turn, previousId: activeTurn?.id });
       setDraft('');
       await refresh();
@@ -477,17 +510,26 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
       <div className="conversation-actions">
         {expand && <button type="button" className="text-button" onClick={expand}>Open in Projects <ArrowRight size={14} /></button>}
         <button type="button" className="icon-button" title="Refresh conversation" aria-label="Refresh conversation"
-          disabled={loading} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button>
+          disabled={loading || running} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button>
       </div>
     </div>
-    <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}>
+    <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}
+      onScroll={event => {
+        const view = event.currentTarget;
+        followLive.current = view.scrollHeight - view.scrollTop - view.clientHeight < 54;
+      }}>
       {conversation?.older && <button type="button" className="text-button" disabled={loading}
         onClick={() => void read(conversation.older)}>Load older messages</button>}
-      {loading && <p className="muted" role="status">Loading messages…</p>}
+      {loading && !running && <p className="muted" role="status">Loading messages…</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {!loading && !error && !conversation?.messages.length && <p className="muted">No saved messages on this page.</p>}
       {conversation?.messages.map(({ role, text }, index, messages) => <article className={`event ${role === 'user' ? 'user' : 'agent'}`}
         key={messages.length - index}><strong className="event-label">{role === 'user' ? 'You' : label}</strong><p>{text}</p></article>)}
+      {preview && <>
+        <article className="event user"><strong className="event-label">You</strong><p>{preview.prompt}</p></article>
+        {preview.replies.map(item => <article className="event agent live-reply" key={item.id}>
+          <strong className="event-label">{label}</strong><p>{item.text}</p></article>)}
+      </>}
     </div>
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
       <div className="composer-controls">
@@ -498,7 +540,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
           : <button className="primary" disabled={sending || !draft.trim()}><Send size={15} /> Send</button>}
       </div>
       {(sending || running || turn?.status === 'stopped') && <p className="muted" role="status">
-        {stopping ? 'Stopping the follow-up…' : running ? `${label} is working…` : sending ? 'Sending…' : 'Follow-up stopped.'}</p>}
+        {stopping ? 'Stopping the follow-up…' : running ? preview?.activity || `${label} is working…` : sending ? 'Sending…' : 'Follow-up stopped.'}</p>}
       {(followupError || (!sending && turn?.error)) && <p className="error" role="alert">{followupError || turn?.error}</p>}
     </form>}
     <details className="conversation-details">

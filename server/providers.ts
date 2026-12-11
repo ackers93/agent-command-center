@@ -59,17 +59,15 @@ function claudeStatus(output: string) {
   return { installed: true, auth: 'unknown' as const };
 }
 
-function signedInEnv() {
+export function signedInEnv() {
   const env = { ...providerEnv };
   for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY']) delete env[key];
   return env;
 }
 
-export function nativeResume(agent: 'claude' | 'codex', sessionId: string) {
-  const args = agent === 'claude'
-    ? ['--print', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'default', '--resume', sessionId]
-    : ['exec', '--json', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"',
-      'resume', '--skip-git-repo-check', sessionId, '--', '-'];
+export function nativeClaudeResume(sessionId: string) {
+  const args = ['--print', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
+    '--permission-mode', 'default', '--resume', sessionId];
   return { args, env: signedInEnv() };
 }
 
