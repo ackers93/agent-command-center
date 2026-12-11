@@ -2,11 +2,11 @@ import { StrictMode, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Activity, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
-  Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, Plus, Plug, RefreshCw,
-  Send, Square, Terminal, Trash2, Users, X,
+  Activity, Archive, ArchiveRestore, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
+  Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, Pencil, Plus, Plug, RefreshCw,
+  Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
-import { agents, defaultRepositoryPath, names } from './types.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, names } from './types.ts';
 import type { Agent, Diff, FolderSuggestion, Log, Project, RepositoryChoice, Run, State, Status } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
@@ -19,7 +19,7 @@ type Selection = { agent: Agent; runId?: string; tab: ActivityTab };
 const nav = [
   { id: 'overview', label: 'Overview', icon: House },
   { id: 'inbox', label: 'Inbox', icon: Inbox },
-  { id: 'runs', label: 'Runs', icon: Activity },
+  { id: 'runs', label: 'Sessions', icon: Activity },
   { id: 'connections', label: 'MCP Connections', icon: Plug },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
 ] as const;
@@ -27,7 +27,7 @@ const statuses: Record<Status, string> = {
   running: 'Working', waiting: 'Needs input', review: 'Ready for review',
   failed: 'Failed', stopped: 'Stopped', reviewed: 'Reviewed',
 };
-const needsAttention = (run: Run) => ['waiting', 'review', 'failed', 'stopped'].includes(run.status);
+const needsAttention = (run: Run) => !run.archivedAt && ['waiting', 'review', 'failed', 'stopped'].includes(run.status);
 const listings: Record<Agent, { setup: string; command: string }> = {
   claude: { setup: 'Install Claude Code', command: 'claude auth login' },
   codex: { setup: 'Install Codex CLI', command: 'codex login' },
@@ -77,6 +77,76 @@ function RunRows({ runs, open, data, inbox = false, compact = false }: {
     </span>
     <StatusChip status={run.status} />{!compact && <ArrowRight size={16} className="run-arrow" />}
   </button>)}</div>;
+}
+
+function ProjectSessions({ projects, runs, selected, open, refresh }: {
+  projects: Project[]; runs: Run[]; selected?: Run; open: (run: Run) => void; refresh: () => Promise<void>;
+}) {
+  const [expanded, setExpanded] = useState<Record<string, boolean>>({});
+  const [archiving, setArchiving] = useState<string>();
+  const [error, setError] = useState('');
+  const selectedProject = selected?.projectId;
+  useEffect(() => {
+    if (selectedProject) setExpanded(previous => ({ ...previous, [selectedProject]: true }));
+  }, [selectedProject]);
+
+  const byProject = new Map<string, Run[]>();
+  for (const run of runs) {
+    const group = byProject.get(run.projectId) ?? [];
+    group.push(run);
+    byProject.set(run.projectId, group);
+  }
+
+  async function archiveFinished(project: Project) {
+    setArchiving(project.id);
+    setError('');
+    try {
+      await api('/projects/' + project.id + '/archive-finished', {});
+      await refresh();
+    } catch (error) { setError((error as Error).message); }
+    finally { setArchiving(undefined); }
+  }
+
+  if (!projects.length) return <div className="empty">
+    <span className="empty-icon"><FolderGit2 size={22} /></span><strong>No projects yet</strong>
+    <p>Pick a repository in New run to start its session history.</p>
+  </div>;
+
+  function sessionRow(run: Run) {
+    return <button className="project-session" type="button" key={run.id} aria-current={selected?.id === run.id ? 'true' : undefined}
+      title={`${run.title} · ${names[run.agent]} · ${statuses[run.status]}`} onClick={() => open(run)}>
+      <AgentIcon agent={run.agent} small />
+      <span className="sr-only">{names[run.agent]}:</span><span className="session-name">{run.title}</span>
+      {!run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={statuses[run.status]} />}
+    </button>;
+  }
+
+  return <div className="project-sessions">
+    {error && <p className="error" role="alert">{error}</p>}
+    {projects.map((project, index) => {
+      const sessions = byProject.get(project.id) ?? [];
+      const active = sessions.filter(run => !run.archivedAt);
+      const archived = sessions.filter(run => run.archivedAt);
+      const isOpen = expanded[project.id] ?? (index === 0 && !selectedProject);
+      const bulk = active.filter(canBulkArchive).length;
+      return <div className="project-group" key={project.id}>
+        <button className="project-toggle" type="button" aria-expanded={isOpen} aria-controls={'sessions-' + project.id}
+          title={project.path} onClick={() => setExpanded(previous => ({ ...previous, [project.id]: !isOpen }))}>
+          <ChevronRight size={15} /><FolderGit2 size={16} /><strong>{project.name}</strong>
+          <span className="nav-count" title={`${active.length} sessions`}>{active.length}</span>
+        </button>
+        {isOpen && <div className="project-children" id={'sessions-' + project.id}>
+          {active.length ? active.map(sessionRow) : <p className="muted project-empty">No open sessions</p>}
+          {bulk > 0 && <button className="text-button archive-finished" type="button" disabled={archiving === project.id}
+            onClick={() => void archiveFinished(project)}><Archive size={14} /> Archive finished ({bulk})</button>}
+          {archived.length > 0 && <details className="project-archive">
+            <summary>Archived ({archived.length})</summary>
+            {archived.map(sessionRow)}
+          </details>}
+        </div>}
+      </div>;
+    })}
+  </div>;
 }
 
 function RepositoryPathField() {
@@ -271,6 +341,7 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [diffError, setDiffError] = useState('');
+  const [draftTitle, setDraftTitle] = useState<string>();
   const cursor = useRef(0);
   const timeline = useRef<HTMLDivElement>(null);
   const followLatest = useRef(true);
@@ -306,12 +377,13 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     if (timeline.current && followLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [entries, tab]);
 
-  async function act(action: string, body: object = {}) {
+  async function act(action: string, body: object = {}, method?: string) {
     setBusy(true);
     setError('');
     try {
-      await api(`/runs/${run.id}/${action}`, body);
+      await api(`/runs/${run.id}${action ? '/' + action : ''}`, body, method);
       if (action === 'follow-up' || action === 'redirect') setFollowup('');
+      if (method === 'PATCH' && 'title' in body) setDraftTitle(undefined);
       await refresh();
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
@@ -325,13 +397,20 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
     } else grouped.push(entry);
   }
   return <div className="run-detail">
-    <div className="task-bar">
+    {draftTitle === undefined ? <div className="task-bar">
       <strong title={run.title}><i className={`run-diamond ${run.status}`} />{run.title}</strong>
+      <button type="button" className="icon-button rename-session" title="Rename session" aria-label="Rename session" onClick={() => setDraftTitle(run.title)}><Pencil size={14} /></button>
       <div className="tabs" aria-label="Run view">
         <button type="button" aria-pressed={tab === 'activity'} onClick={() => setTab('activity')}><Activity size={15} /> Activity</button>
         <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab('diff')}><GitPullRequest size={15} /> Diff</button>
       </div>
-    </div>
+    </div> : <form className="task-bar rename-form" onSubmit={event => {
+      event.preventDefault();
+      if (draftTitle.trim()) void act('', { title: draftTitle }, 'PATCH');
+    }}><input aria-label="Session name" autoFocus required maxLength={100} value={draftTitle} onChange={event => setDraftTitle(event.target.value)} />
+      <button className="primary" disabled={busy || !draftTitle.trim()}>Save name</button>
+      <button className="icon-button" type="button" aria-label="Cancel rename" onClick={() => setDraftTitle(undefined)}><X size={16} /></button>
+    </form>}
     {tab === 'activity' ? <div className="timeline" ref={timeline} aria-label="Run activity" tabIndex={0}
       onScroll={event => {
         const node = event.currentTarget;
@@ -340,7 +419,7 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
         {!grouped.length && <p className="muted">Waiting for the agent’s first update…</p>}
         {grouped.map(entry => <article key={entry.id} className={`event ${entry.kind}`}>
           <span className="event-label">{entry.kind === 'user' ? 'You' : entry.kind === 'agent' ? names[run.agent] : entry.kind === 'tool' ? 'Tool' : 'Runner'}</span>
-          <p>{entry.text.replace(/\bNEEDS_INPUT\s*:\s*/i, '')}</p>
+          <p>{entry.text.replace(/^SESSION_TITLE:[^\n]*(?:\n|$)/gmi, '').replace(/\bNEEDS_INPUT\s*:\s*/i, '').trim()}</p>
         </article>)}
       </div> : <div className="diff-panel">
         <div className="diff-header"><div><strong>Working tree changes</strong><small title={run.worktree}>{run.worktree}</small></div>
@@ -352,8 +431,11 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
           className={line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''}>{line || ' '}{'\n'}</span>)}</pre>}
         {diff?.truncated && <p className="muted">This preview is trimmed. The full changes are in the run’s worktree.</p>}
       </div>}
-      <form className="composer" onSubmit={event => { event.preventDefault(); if (followup.trim()) void act('follow-up', { prompt: followup }); }}>
-        {error && <p role="alert" className="error">{error}</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      {run.archivedAt ? <div className="session-actions">
+        <span className="muted">Archived session</span>
+        <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
+      </div> : <form className="composer" onSubmit={event => { event.preventDefault(); if (followup.trim()) void act('follow-up', { prompt: followup }); }}>
         {run.queued && <p className="queued"><Clock size={14} /> Follow-up queued · {run.queued}</p>}
         <label className="sr-only" htmlFor="followup">Send a follow-up</label>
         <div className="composer-controls">
@@ -365,9 +447,14 @@ function RunDetail({ run, revision, tab, setTab, refresh }: {
         </div>
         {run.status === 'running' && run.sessionId && followup.trim() && <button type="button" className="text-button composer-extra"
           disabled={busy} onClick={() => void act('redirect', { prompt: followup })}>Interrupt and steer</button>}
-        {needsAttention(run) && <button type="button" className="text-button composer-extra"
-          disabled={busy} onClick={() => void act('review')}><Check size={16} /> Mark reviewed</button>}
-      </form>
+        {run.status !== 'running' && <div className="session-actions">
+          {needsAttention(run) && <button type="button" className="text-button"
+            disabled={busy} onClick={() => void act('review')}><Check size={16} /> Mark reviewed</button>}
+          <button type="button" className="text-button" disabled={busy} onClick={() => void act('', { archived: true }, 'PATCH')}>
+            <Archive size={16} /> Archive session
+          </button>
+        </div>}
+      </form>}
   </div>;
 }
 
@@ -421,11 +508,6 @@ function App() {
   function openRun(run: Run, tab: ActivityTab = 'activity') {
     showActivity({ agent: run.agent, runId: run.id, tab });
   }
-  function openAgent(agent: Agent) {
-    const runs = data?.runs.filter(run => run.agent === agent) ?? [];
-    const latest = runs.find(run => run.status === 'running') ?? runs[0];
-    showActivity({ agent, runId: latest?.id, tab: 'activity' });
-  }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
   function newRun(agent?: Agent) {
     setChosenAgent(agent ?? agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
@@ -477,25 +559,11 @@ function App() {
         {!data && !loadError && <div className="loading"><LoaderCircle className="spin" size={22} /> Connecting to your local runner…</div>}
         {data && page === 'overview' ? <>
             <div className="dashboard-grid">
-              <section className="panel agent-panel" aria-label="Agents">
-                <div className="panel-head"><div><Users size={19} /><h2>Agents</h2></div>
-                  <button className="icon-button" aria-label="Refresh agent status" title="Refresh agent status" disabled={busy} onClick={() => void checkAgents()}>
-                    <RefreshCw size={16} className={busy ? 'spin' : ''} />
-                  </button>
+              <section className="panel project-panel" aria-label="Projects">
+                <div className="panel-head"><div><FolderGit2 size={19} /><h2>Projects</h2></div>
+                  <button className="icon-button" aria-label="Add project" title="Add project" onClick={() => showDialog('project')}><Plus size={17} /></button>
                 </div>
-                <div className="agent-roster">{agents.map(agent => {
-                  const availability = data.providers[agent];
-                  const count = data.runs.filter(run => run.agent === agent && run.status === 'running').length;
-                  const label = count ? (count === 1 ? 'Working' : `${count} working`) : !availability.installed ? 'Unavailable'
-                    : availability.auth === 'sign-in-required' ? 'Sign in' : availability.auth === 'signed-in' ? 'Ready' : 'Idle';
-                  return <button type="button" key={agent} className="agent-row" aria-pressed={selection?.agent === agent}
-                    aria-label={`Open ${names[agent]} activity`} onClick={() => openAgent(agent)}>
-                    <AgentIcon agent={agent} /><strong>{names[agent]}</strong>
-                    <span className={`agent-state ${count ? 'running' : label === 'Ready' ? 'review' : ''}`}>
-                      <i />{label}
-                    </span>
-                  </button>;
-                })}</div>
+                <ProjectSessions projects={data.projects} runs={data.runs} selected={selected} open={openRun} refresh={refresh} />
               </section>
 
               <section className="panel activity-panel" ref={activityBox} aria-label="Agent activity">
@@ -508,16 +576,8 @@ function App() {
                 </div>
                 {selected && selection ? <RunDetail key={selected.id} run={selected} revision={revision} tab={selection.tab} refresh={refresh}
                   setTab={tab => setSelection({ ...selection, tab })} /> : <div className="empty activity-empty">
-                    {selection ? <>
-                      <AgentIcon agent={selection.agent} />
-                      <strong>No runs for {names[selection.agent]} yet</strong>
-                      {!data.providers[selection.agent].installed || data.providers[selection.agent].auth === 'sign-in-required'
-                        ? <p>{!data.providers[selection.agent].installed ? listings[selection.agent].setup : <>Sign in with <code>{listings[selection.agent].command}</code></>} and refresh agent status.</p>
-                        : <button className="secondary" onClick={() => newRun(selection.agent)}><Plus size={16} /> Start a run</button>}
-                    </> : <>
-                      <span className="empty-icon"><Activity size={22} /></span>
-                      <strong>Select an agent</strong><p>Open its activity, send a follow-up, or stop a run.</p>
-                    </>}
+                    <span className="empty-icon"><Activity size={22} /></span>
+                    <strong>Select a session</strong><p>Expand a project to see its agent sessions.</p>
                 </div>}
               </section>
 
@@ -532,8 +592,9 @@ function App() {
               </section>
             </div>
           </> : data && (page === 'inbox' || page === 'runs') ? <>
-            <div className="page-heading"><div><h1>{page === 'inbox' ? 'Inbox' : 'Runs'}</h1><p>{page === 'inbox' ? 'Answer questions, investigate failures, and review results.' : 'Follow your agents from the first prompt to the final diff.'}</p></div></div>
-            <section className="panel"><RunRows runs={page === 'inbox' ? attention : data.runs} open={openRun} data={data} inbox={page === 'inbox'} /></section>
+            <div className="page-heading"><div><h1>{page === 'inbox' ? 'Inbox' : 'Sessions'}</h1><p>{page === 'inbox' ? 'Answer questions, investigate failures, and review results.' : 'Open and archived sessions by repository.'}</p></div></div>
+            <section className="panel">{page === 'inbox' ? <RunRows runs={attention} open={openRun} data={data} inbox />
+              : <ProjectSessions projects={data.projects} runs={data.runs} selected={selected} open={openRun} refresh={refresh} />}</section>
           </> : data && page === 'projects' ? <>
             <div className="page-heading"><div><h1>Projects</h1><p>Local Git repositories available to your agents.</p></div>
               <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>
@@ -571,6 +632,7 @@ function App() {
         </> : <>
           <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
+          <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
           <RunRepositoryField projects={data.projects} />
           <label>Task<textarea name="task" rows={4} maxLength={16000} placeholder="Describe what the agent should do…" required autoFocus /></label>
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}

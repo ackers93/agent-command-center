@@ -90,7 +90,7 @@ export function invocation(run: Run, prompt: string) {
     '--allowed-mcp-server-names', run.mcps.map(server => server.name).join(',') || 'agent-village-no-servers'], env };
 }
 
-export type AgentEvent = { kind?: Exclude<Log['kind'], 'user'>; text?: string; sessionId?: string; attention?: boolean; failed?: boolean };
+export type AgentEvent = { kind?: Exclude<Log['kind'], 'user'>; text?: string; sessionId?: string; title?: string; attention?: boolean; failed?: boolean };
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === 'object' ? value as Json : {};
 const string = (value: unknown) => typeof value === 'string' ? value : undefined;

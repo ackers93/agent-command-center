@@ -61,8 +61,9 @@ export function runGemini(
       return;
     }
     if (message.method === 'session/update') {
-      if (!prompting) return;
       const update = message.params?.update;
+      if (update?.sessionUpdate === 'session_info_update' && update.title) emit({ title: update.title });
+      if (!prompting) return;
       if (update?.sessionUpdate === 'agent_message_chunk') emit({ kind: 'agent', text: update.content?.text });
       else if (update?.sessionUpdate === 'tool_call') emit({ kind: 'tool', text: update.title ?? 'Tool call' });
       return;

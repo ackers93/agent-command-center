@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, type Diff, type Log, type Mcp, type Project, type Run, type State } from '../src/types.ts';
+import { agents, canBulkArchive, type Diff, type Log, type Mcp, type Project, type Run, type State } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
@@ -124,7 +124,10 @@ async function runTurn(run: Run, prompt: string) {
   try {
     const executable = await findCli(run.agent);
     if (!executable) throw new Error(`Install the ${run.agent} CLI and make it available on PATH.`);
-    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.';
+    const titleHint = !run.titleSource
+      ? ' Give this session a concise, descriptive name. Put it on a separate line as SESSION_TITLE: followed by the title, before NEEDS_INPUT if present.'
+      : '';
+    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.' + titleHint;
     const { args, env } = invocation(run, request);
     const secrets = run.mcps.flatMap(server => {
       const token = server.tokenEnv && env[server.tokenEnv];
@@ -153,6 +156,16 @@ async function runTurn(run: Run, prompt: string) {
         const latest = getRun(run.id);
         latest.sessionId = event.sessionId;
         update(latest);
+      }
+      if (event.title) {
+        const latest = getRun(run.id);
+        const title = redact(event.title).trim().replace(/\s+/g, ' ').slice(0, 100);
+        if (title && latest.titleSource !== 'manual' && (latest.title !== title || latest.titleSource !== 'native')) {
+          latest.title = title;
+          latest.titleSource = 'native';
+          saveRun(latest);
+          changed();
+        }
       }
       attention ||= !!event.attention;
       failed ||= !!event.failed;
@@ -189,6 +202,11 @@ async function runTurn(run: Run, prompt: string) {
       const latest = getRun(run.id);
       latest.status = active.interruption ? 'stopped' : attention ? 'waiting'
         : failed || (!protocolCompleted && (code !== 0 || signal || run.agent === 'gemini')) ? 'failed' : /\bNEEDS_INPUT\s*:/i.test(ending) ? 'waiting' : 'review';
+      const suggested = ending.match(/^SESSION_TITLE:[ \t]*(.+)$/mi)?.[1]?.trim().slice(0, 100);
+      if (suggested && !latest.titleSource && latest.status !== 'failed') {
+        latest.title = redact(suggested);
+        latest.titleSource = 'agent';
+      }
       if (latest.status === 'failed') log(latest, 'system', `Agent exited (${signal ?? code ?? 'error'}).`);
       const next = latest.queued;
       latest.queued = null;
@@ -387,9 +405,45 @@ app.get('/api/runs/:id/diff', async req => {
     throw new AppError(409, 'Git could not read this workspace. Check that its worktree still exists.');
   }
 });
+app.patch('/api/runs/:id', async req => {
+  const run = getRun(idSchema.parse((req.params as { id: string }).id));
+  const input = z.object({
+    title: z.string().trim().min(1).max(100).optional(),
+    archived: z.boolean().optional(),
+  }).refine(value => value.title !== undefined || value.archived !== undefined, 'Choose a session change.').parse(req.body);
+  if (input.archived && run.status === 'running') throw new AppError(409, 'Stop the active session before archiving it.');
+  if (input.title !== undefined) {
+    run.title = input.title.replace(/\s+/g, ' ');
+    run.titleSource = 'manual';
+  }
+  if (input.archived === true && !run.archivedAt) run.archivedAt = Date.now();
+  if (input.archived === false) delete run.archivedAt;
+  saveRun(run);
+  changed();
+  return run;
+});
+
+app.post('/api/projects/:id/archive-finished', async req => {
+  const projectId = idSchema.parse((req.params as { id: string }).id);
+  if (!db.prepare('SELECT 1 FROM projects WHERE id=?').get(projectId)) throw new AppError(404, 'Project not found.');
+  const finished = listRuns().filter(run => run.projectId === projectId && canBulkArchive(run));
+  const archivedAt = Date.now();
+  db.exec('BEGIN');
+  try {
+    for (const run of finished) saveRun({ ...run, archivedAt });
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+  changed();
+  return { archived: finished.length };
+});
+
 app.post('/api/runs/:id/follow-up', async req => {
   const run = getRun(idSchema.parse((req.params as { id: string }).id));
   const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  if (run.archivedAt) throw new AppError(409, 'Restore this session before continuing it.');
   if (run.status === 'running') {
     run.queued = prompt;
     update(run);

@@ -29,6 +29,7 @@ if (name === 'gemini') {
     if (message.method === 'session/new' || message.method === 'session/load') {
       if (message.params.mcpServers[0]?.url !== 'https://example.com/mcp') throw new Error('Gemini did not receive the MCP');
       if (message.method === 'session/load' && message.params.sessionId !== sid) throw new Error('Gemini did not resume');
+      print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'session_info_update', title: 'Gemini native title' } } });
       return respond({ sessionId: sid });
     }
     if (message.method !== 'session/prompt') return;
@@ -49,8 +50,9 @@ const send = () => {
   if (prompt.includes('long turn')) return;
   const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished ' + name;
   fs.writeFileSync(name + '.txt', text + '\\n');
-  if (name === 'claude') print({ type: 'assistant', message: { content: [{ type: 'text', text }] } });
-  if (name === 'codex') print({ type: 'item.completed', item: { type: 'agent_message', text } });
+  const response = text + '\\nSESSION_TITLE: Fixture ' + name;
+  if (name === 'claude') print({ type: 'assistant', message: { content: [{ type: 'text', text: response }] } });
+  if (name === 'codex') print({ type: 'item.completed', item: { type: 'agent_message', text: response } });
 };
 if (prompt.includes('long turn')) setInterval(send, 1000);
 else setTimeout(send, 220);
@@ -85,9 +87,9 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     let errors = '';
     server.stderr?.on('data', chunk => { errors += chunk; });
     const origin = `http://127.0.0.1:${port}`;
-    async function request<T>(path: string, body?: unknown): Promise<T> {
+    async function request<T>(path: string, body?: unknown, method = 'POST'): Promise<T> {
       const response = await fetch(origin + '/api' + path, body !== undefined ? {
-        method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
+        method, headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(body),
       } : undefined);
       const data = await response.json();
       assert.ok(response.ok, JSON.stringify(data));
@@ -131,9 +133,11 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     for (const agent of ['claude', 'codex', 'gemini'] as const) {
       const run = await start(agent, agent === 'gemini' ? 'ask a question' : 'first task');
       if (agent === 'gemini') await waitStatus(run.id, 'waiting');
+      if (agent === 'claude') await request('/runs/' + run.id, { title: 'Pinned Claude title' }, 'PATCH');
       await request('/runs/' + run.id + '/follow-up', { prompt: 'follow-up' });
       const done = await waitStatus(run.id, 'review');
       assert.ok(done.sessionId);
+      assert.equal(done.title, { claude: 'Pinned Claude title', codex: 'Fixture codex', gemini: 'Gemini native title' }[agent]);
       const events = await request<Log[]>('/runs/' + run.id + '/logs');
       assert.ok(events.some(entry => entry.kind === 'user' && entry.text === 'follow-up'));
       const diff = await request<Diff>('/runs/' + run.id + '/diff');
@@ -148,8 +152,22 @@ test('launches all agents with a selected MCP, resumes turns, and reviews isolat
     assert.equal(registered.id, saved[0].id);
     const long = await start('codex', 'long turn', registered.id);
     await eventually(async () => (await find(long.id))?.sessionId || undefined);
+    const cannotArchive = await fetch(origin + '/api/runs/' + long.id, {
+      method: 'PATCH', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ archived: true }),
+    });
+    assert.equal(cannotArchive.status, 409);
     await request('/runs/' + long.id + '/redirect', { prompt: 'redirected' });
     await waitStatus(long.id, 'review');
+    const waiting = await start('gemini', 'ask a question');
+    await waitStatus(waiting.id, 'waiting');
+    const bulk = await request<{ archived: number }>('/projects/' + registered.id + '/archive-finished', {});
+    assert.equal(bulk.archived, 4);
+    assert.equal((await find(waiting.id))?.archivedAt, undefined);
+    assert.ok((await find(long.id))?.archivedAt);
+    const restored = await request<Run>('/runs/' + long.id, { archived: false }, 'PATCH');
+    assert.equal(restored.archivedAt, undefined);
+    assert.equal(restored.status, 'review');
+    assert.ok((await request<Log[]>('/runs/' + long.id + '/logs')).length);
     const result = await execute('git', ['-C', project, 'status', '--porcelain']);
     assert.equal(result.stdout, '');
   } finally {

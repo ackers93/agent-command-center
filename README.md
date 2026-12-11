@@ -57,6 +57,17 @@ The inbox includes completed runs, failures, stopped runs, and questions.
 CLI turns run without an interactive approval dialog. Reported permission blocks
 surface in the activity log, where you can ask for a different approach.
 
+## Session history
+
+Expand a repository under **Projects** to view its sessions. Use the pencil in
+an open session to rename it. The dashboard can accept an agent-proposed name
+and Gemini title events, and keeps your manual names.
+
+**Archive finished** clears completed, failed, and stopped sessions from that
+project's open list. Individual sessions can also be archived from their
+activity panel. Expand **Archived** to review or restore a session, including
+its worktree and diff.
+
 ## MCP
 
 Add a Streamable HTTP endpoint under **MCP connections** and select it when

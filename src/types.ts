@@ -10,6 +10,7 @@ export type Mcp = { id: string; name: string; url: string; tokenEnv: string };
 export type Run = {
   id: string; projectId: string; agent: Agent; title: string; task: string;
   status: Status; updated: number; created: number; base: string; worktree: string;
+  archivedAt?: number; titleSource?: 'agent' | 'native' | 'manual';
   sessionId: string | null; mcps: Mcp[]; queued: string | null;
 };
 export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system'; text: string; at: number };
@@ -18,3 +19,5 @@ export type State = {
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };
+
+export const canBulkArchive = (run: Run) => !run.archivedAt && run.status !== 'running' && run.status !== 'waiting';

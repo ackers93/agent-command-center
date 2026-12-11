@@ -366,3 +366,29 @@ legend { margin-bottom: 5px; }
 }
 .run-repository .repository-controls select { min-width: 0; margin: 0; }
 .run-repository .repository-mode { margin-top: 4px; }
+
+.project-sessions { padding: 8px; min-height: 0; overflow: auto; display: grid; gap: 7px; align-content: start; }
+.project-group { min-width: 0; }
+.project-toggle, .project-session {
+  width: 100%; min-width: 0; display: flex; align-items: center; gap: 6px; padding: 5px 6px;
+  text-align: left; border: 1px solid var(--line); border-radius: 5px 2px; background: var(--plate); min-height: 37px;
+}
+.project-toggle strong, .project-session .session-name { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.project-toggle:hover, .project-session:hover { background: var(--inset); }
+.project-toggle[aria-expanded=true] > svg:first-child { transform: rotate(90deg); }
+.project-children { margin-left: 8px; padding: 5px 0 0 6px; border-left: 1px solid var(--line); display: grid; gap: 4px; }
+.project-session { min-height: 29px; padding: 2px 5px; font-size: 15px; }
+.project-session[aria-current=true] { border-color: var(--selected-line); background: var(--selected); }
+.project-session .agent-icon { width: 19px; height: 20px; flex-basis: 19px; font-size: 18px; }
+.project-session .agent-icon svg { width: 15px; }
+.project-session .run-diamond { width: 5px; height: 5px; flex-basis: 5px; margin-inline: 3px; }
+.project-empty, .project-archive summary { color: var(--muted); padding: 3px; font-size: 14px; }
+.project-archive summary { cursor: pointer; }
+.project-archive .project-session { margin-top: 4px; }
+.archive-finished { justify-self: start; font-size: 14px; min-height: 25px; }
+.task-bar .rename-session { margin-left: auto; width: 25px; height: 24px; }
+.rename-form input { margin: 0; min-width: 0; }
+.rename-form .primary { min-height: 31px; font-size: 15px; }
+.session-actions { display: flex; justify-content: flex-end; align-items: center; flex-wrap: wrap; gap: 5px 8px; }
+.agent-status-refresh { justify-self: end; margin-top: -6px; }
+@media (max-width: 790px) { .project-sessions { max-height: 310px; } }
