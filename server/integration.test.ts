@@ -5,9 +5,11 @@ import { appendFile, mkdir, mkdtemp, readFile, realpath, rm, writeFile } from 'n
 import { createServer } from 'node:net';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
+import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
 import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeTurn, Run, State } from '../src/types.ts';
+import { parsePatch } from '../src/diff.ts';
 import { execute } from './providers.ts';
 import { discoverRepositories } from './project-folders.ts';
 
@@ -59,7 +61,11 @@ if (name === 'codex' && args[0] === 'app-server') {
         data: [{ items: [
           { type: 'userMessage', content: [{ type: 'text', text: older ? 'Older question' : 'Native Codex question' }] },
           { type: 'commandExecution', command: 'private command metadata' },
-          { type: 'fileChange', status: 'completed', changes: [{ path: 'history.txt', diff: '@@ -1 +1 @@\\n-old\\n+recorded edit' }] },
+          { type: 'fileChange', status: 'completed', changes: [
+            { path: 'history.txt', diff: '@@ -1,2 +1,2 @@\\n context\\n--- removed source text\\n+++ added source text' },
+            { path: 'created.txt', kind: { type: 'add' }, diff: 'recorded edit\\nsecond line\\n' },
+            { path: 'removed.txt', kind: { type: 'delete' }, diff: 'deleted content\\n' },
+          ] },
           { type: 'agentMessage', text: older ? 'Older answer' : 'Native Codex answer' },
           ...newItems,
         ] }],
@@ -193,9 +199,10 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     const claudeHome = join(directory, 'claude');
     const claudeSessions = join(claudeHome, 'projects', '-fixture');
     const codexHome = join(directory, 'codex');
+    const dataDirectory = join(directory, 'data');
     await Promise.all([
       mkdir(bin), mkdir(project, { recursive: true }), mkdir(join(directory, '.gemini')),
-      mkdir(claudeSessions, { recursive: true }), mkdir(codexHome),
+      mkdir(claudeSessions, { recursive: true }), mkdir(codexHome), mkdir(dataDirectory),
     ]);
     const transcript = join(claudeSessions, '6f302892-8cbe-4c7a-9d26-ae26a2984cf7.jsonl');
     await writeFile(transcript, JSON.stringify({
@@ -241,6 +248,13 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     const port = address.port;
     probe.close();
     await once(probe, 'close');
+
+    const previousTurn = 'ca8adcab-4926-441e-ade9-895cc6f46b10';
+    const existing = new DatabaseSync(join(dataDirectory, 'village.sqlite'));
+    existing.exec('CREATE TABLE native_diffs (session TEXT NOT NULL, turn TEXT NOT NULL, at INTEGER NOT NULL, value TEXT NOT NULL, PRIMARY KEY(session, turn))');
+    existing.prepare('INSERT INTO native_diffs VALUES (?, ?, ?, ?)').run('codex:dd0c4b80-9768-4339-b810-533c58d3ce0a',
+      previousTurn, 1767225600000, JSON.stringify({ status: 'M\trecorded.txt\n', patch: '+previous', truncated: false }));
+    existing.close();
 
     server = spawn(process.execPath, ['server/index.ts'], {
       env: { ...process.env, PATH: bin + ':' + process.env.PATH, GEMINI_CLI_HOME: directory, CLAUDE_CONFIG_DIR: claudeHome, CODEX_HOME: codexHome, VILLAGE_NATIVE_CHECKOUT: nativeCheckout, VILLAGE_DATA_DIR: join(directory, 'data'), VILLAGE_PORT: String(port) },
@@ -305,9 +319,18 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     ] });
     assert.deepEqual((await conversation(outsideCodex.id, codexPage.older)).messages.map(message => message.text), ['Older question', 'Older answer']);
     const nativePath = (id: string) => '/native-sessions/' + encodeURIComponent(id);
-    const historyDiff = await request<NativeDiff>(nativePath(outsideCodex.id) + '/diff');
+    const historyDiff = await request<NativeDiff>(nativePath(outsideCodex.id) + '/diff?turn=recorded');
     assert.equal(historyDiff.selected, 'recorded');
     assert.match(historyDiff.diff.patch, /\+recorded edit/);
+    const files = parsePatch(historyDiff.diff.patch);
+    assert.deepEqual(files.map(file => [file.path, file.added, file.removed]), [
+      ['history.txt', 1, 1], ['created.txt', 2, 0], ['removed.txt', 0, 1],
+    ]);
+    assert.deepEqual(files[0].rows.slice(-2), [
+      { kind: 'removed', old: 2, text: '-- removed source text' },
+      { kind: 'added', next: 2, text: '++ added source text' },
+    ]);
+    assert.ok(listing.nativeReviews.some(review => review.id === previousTurn && review.files === 1 && !review.reviewedAt));
     const claudeHistory = await request<NativeDiff>(nativePath('claude:' + externalClaude) + '/diff');
     assert.equal(claudeHistory.selected, 'recorded');
     assert.match(claudeHistory.diff.patch, /\+recorded Claude edit/);
@@ -341,6 +364,16 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       if (agent === 'codex') assert.match(captured.diff.patch, /added-by-codex\.txt/);
       const { stdout: staged } = await execute('git', ['-C', nativeCheckout, 'diff', '--cached', '--name-only']);
       assert.equal(staged.trim(), 'already-staged.txt');
+      const review = (await state()).nativeReviews.find(review => review.id === turn.id);
+      assert.equal(review?.sessionId, id);
+      assert.equal(review?.files, agent === 'claude' ? 1 : 2);
+      assert.ok(!review?.reviewedAt);
+      await request(nativePath(id) + '/diffs/' + turn.id + '/review', {});
+      const reviewed = (await state()).nativeReviews.find(review => review.id === turn.id);
+      assert.equal(typeof reviewed?.reviewedAt, 'number');
+      await request(nativePath(id) + '/diffs/' + turn.id + '/review', {});
+      const reviewedDiff = await request<NativeDiff>(nativePath(id) + '/diff?turn=' + turn.id);
+      assert.equal(reviewedDiff.turns.find(candidate => candidate.id === turn.id)?.reviewedAt, reviewed?.reviewedAt);
     }
     const stopPath = nativePath(outsideCodex.id);
     const nativeWaiting = await request<NativeTurn>(stopPath + '/follow-up', { prompt: 'wait for stop' });
@@ -353,6 +386,7 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       const turn = (await state()).nativeTurns?.[outsideCodex.id];
       return turn?.id === nativeWaiting.id && turn.status === 'stopped' ? turn : undefined;
     });
+    assert.ok(!(await state()).nativeReviews.some(review => review.id === nativeWaiting.id));
     assert.deepEqual((await state()).runs, []);
     const renamed = await request<{ title: string }>('/native-sessions/' + encodeURIComponent(outsideCodex.id), { title: 'Renamed external session' }, 'PATCH');
     assert.equal(renamed.title, 'Renamed external session');

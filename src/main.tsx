@@ -7,15 +7,17 @@ import {
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
+import { parsePatch } from './diff.ts';
 
 type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects';
 type Dialog = 'run' | 'project' | 'mcp';
 type ActivityTab = 'activity' | 'diff';
-type Selection = { agent: Agent; runId?: string; tab: ActivityTab };
+type Selection = { agent: Agent; runId?: string; tab: ActivityTab; reviewTurnId?: string };
+type InboxEntry = { kind: 'run'; run: Run } | { kind: 'native'; session: NativeSession; review: NativeReview };
 const nav = [
   { id: 'overview', label: 'Overview', icon: House },
   { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -66,18 +68,25 @@ function Empty({ inbox = false }: { inbox?: boolean }) {
   </div>;
 }
 
-function RunRows({ runs, open, data, inbox = false, compact = false }: {
-  runs: Run[]; open: (run: Run) => void; data: State; inbox?: boolean; compact?: boolean;
+function InboxRows({ entries, open, projects, compact = false }: {
+  entries: InboxEntry[]; open: (entry: InboxEntry) => void; projects: Project[]; compact?: boolean;
 }) {
-  if (!runs.length) return <Empty inbox={inbox} />;
-  return <div className={compact ? "run-list compact" : "run-list"}>{runs.map(run => <button className="run-row" key={run.id} onClick={() => open(run)}>
-    {compact ? <i className={`run-diamond ${run.status}`} aria-hidden="true" /> : <AgentIcon agent={run.agent} small />}
-    <span className="run-text"><strong>{run.title}</strong>
-      {!compact && <small>{names[run.agent]} · {data.projects.find(project => project.id === run.projectId)?.name ?? 'Project'}</small>}
-    </span>
-    <StatusChip status={run.status} />{!compact && <ArrowRight size={16} className="run-arrow" />}
-  </button>)}</div>;
+  if (!entries.length) return <Empty inbox />;
+  return <div className={compact ? 'run-list compact' : 'run-list'}>{entries.map(entry => {
+    const row = entry.kind === 'native' ? entry.session : entry.run;
+    const status = entry.kind === 'native' ? 'review' : entry.run.status;
+    const project = projects.find(project => project.id === row.projectId)?.name ?? 'Project';
+    return <button className="run-row" key={entry.kind === 'native' ? entry.review.id : row.id} onClick={() => open(entry)}>
+      {compact && entry.kind === 'run' ? <i className={`run-diamond ${status}`} aria-hidden="true" /> : <AgentIcon agent={row.agent} small />}
+      <span className="run-text"><strong>{row.title}</strong>
+        {!compact && <small>{names[row.agent]} · {project}{entry.kind === 'native' && ` · ${fileLabel(entry.review.files)} changed`}</small>}
+      </span>
+      <StatusChip status={status} />{!compact && <ArrowRight size={16} className="run-arrow" />}
+    </button>;
+  })}</div>;
 }
+
+const fileLabel = (count: number) => count + (count === 1 ? ' file' : ' files');
 
 function ProjectSessions({ projects, sessions, selected, open, refresh, loading, searchable }: {
   projects: Project[]; sessions: ProjectSession[]; selected?: ProjectSession;
@@ -388,19 +397,44 @@ function RenameSessionDialog({ run, close, refresh }: { run: ProjectSession; clo
 }
 
 function DiffPatch({ patch }: { patch: string }) {
-  return <pre className="patch">{patch.split('\n').map((line, index) => <span key={index}
-    className={line.startsWith('+++') || line.startsWith('---') ? 'meta' : line.startsWith('+') ? 'added' : line.startsWith('-') ? 'removed' : line.startsWith('@@') ? 'hunk' : ''}>{line || ' '}{'\n'}</span>)}</pre>;
+  const files = parsePatch(patch);
+  return <div className="diff-files">{files.map((file, index) => <DiffFile key={file.path + ':' + index} file={file} initiallyOpen={index === 0} />)}</div>;
 }
 
-function NativeDiffPanel({ path, finishedTurn }: { path: string; finishedTurn?: string }) {
-  const [selection, setSelection] = useState('');
+function DiffFile({ file, initiallyOpen }: { file: ReturnType<typeof parsePatch>[number]; initiallyOpen: boolean }) {
+  const [open, setOpen] = useState(initiallyOpen);
+  return <details className="diff-file" open={open} onToggle={event => setOpen(event.currentTarget.open)}>
+    <summary>
+      <ChevronRight size={15} /><span className="diff-filename" title={file.from ? `${file.from} → ${file.path}` : file.path}>
+        {file.from ? `${file.from} → ${file.path}` : file.path}</span>
+      {(file.added > 0 || file.removed > 0) && <span className="diff-count"><span>+{file.added}</span> <span>−{file.removed}</span></span>}
+    </summary>
+    {open && (file.rows.length ? <div className="patch" role="region" aria-label={`Patch for ${file.path}`} tabIndex={0}>
+      <div className="patch-lines">{file.rows.map((row, index) =>
+        row.kind === 'hunk' || row.kind === 'meta' ? <div key={index} className={`patch-row ${row.kind}`}>{row.text}</div> :
+          <div key={index} className={`patch-row ${row.kind}`}>
+            <span aria-hidden="true" className="patch-number">{row.old}</span><span aria-hidden="true" className="patch-number">{row.next}</span>
+            <span className="patch-sign">{row.kind === 'added' ? '+' : row.kind === 'removed' ? '−' : ' '}</span><span>{row.text}</span>
+          </div>
+      )}</div>
+    </div> : <p className="muted diff-no-lines">{file.from ? 'File renamed.' : 'No changed lines were saved for this file.'}</p>)}
+  </details>;
+}
+
+function NativeDiffPanel({ path, finishedTurn, initialTurn = '', refresh }: {
+  path: string; finishedTurn?: string; initialTurn?: string; refresh: () => Promise<void>;
+}) {
+  const [selection, setSelection] = useState(initialTurn);
   const [result, setResult] = useState<NativeDiff>();
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(true);
+  const [marking, setMarking] = useState(false);
+  const [reviewError, setReviewError] = useState('');
   const [revision, setRevision] = useState(0);
   useEffect(() => {
     const controller = new AbortController();
     setError('');
+    setReviewError('');
     setLoading(true);
     void api<NativeDiff>(path + '/diff' + (selection ? '?turn=' + encodeURIComponent(selection) : ''), undefined, undefined, controller.signal)
       .then(value => { if (!controller.signal.aborted) setResult(value); })
@@ -410,6 +444,19 @@ function NativeDiffPanel({ path, finishedTurn }: { path: string; finishedTurn?: 
   }, [path, selection, finishedTurn, revision]);
 
   const recorded = result?.selected === 'recorded';
+  const selected = result?.turns.find(turn => turn.id === result.selected);
+  async function markReviewed(review: NativeReview) {
+    setMarking(true);
+    setReviewError('');
+    try {
+      await api(`${path}/diffs/${review.id}/review`, {});
+      setResult(current => current && ({
+        ...current, turns: current.turns.map(turn => turn.id === review.id ? { ...turn, reviewedAt: Date.now() } : turn),
+      }));
+      await refresh();
+    } catch (error) { setReviewError((error as Error).message); }
+    finally { setMarking(false); }
+  }
   return <div className="diff-panel native-diff" aria-busy={loading}>
     <div className="diff-header">
       <select aria-label="Diff source" value={selection} onChange={event => setSelection(event.target.value)}>
@@ -420,6 +467,13 @@ function NativeDiffPanel({ path, finishedTurn }: { path: string; finishedTurn?: 
       <button className="secondary" onClick={() => setRevision(value => value + 1)}><RefreshCw size={15} /> Refresh</button>
     </div>
     {error ? <p role="alert" className="error">{error}</p> : loading || !result ? <p className="muted">Loading diff…</p> : <>
+      {!!selected?.files && <div className="native-review-actions">
+        <span>{fileLabel(selected.files)} changed</span>
+        {selected.reviewedAt ? <span className="muted" role="status"><Check size={15} /> Reviewed</span>
+          : <button type="button" className="secondary" disabled={marking} onClick={() => void markReviewed(selected)}>
+            <Check size={15} /> {marking ? 'Saving…' : 'Mark reviewed'}</button>}
+      </div>}
+      {reviewError && <p className="error" role="alert">{reviewError}</p>}
       <p className="muted">{recorded ? 'Earlier chats show edits the agent saved. Some tools leave no patch in the transcript.'
         : 'Changes in this Git worktree during the follow-up, including simultaneous edits made outside the chat.'}</p>
       {result.diff.patch ? <DiffPatch patch={result.diff.patch} />
@@ -429,11 +483,13 @@ function NativeDiffPanel({ path, finishedTurn }: { path: string; finishedTurn?: 
   </div>;
 }
 
-function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: {
-  session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; refresh: () => Promise<void>;
+function NativeSessionDetail({ session, project, expand, activeTurn, reviews, refresh }: {
+  session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; reviews: NativeReview[];
+  refresh: () => Promise<void>;
 }) {
   const [copied, setCopied] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
+  const [inlineDiff, setInlineDiff] = useState(false);
   const [copyError, setCopyError] = useState('');
   const [conversation, setConversation] = useState<NativeConversation>();
   const [error, setError] = useState('');
@@ -460,6 +516,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
   const turn = observed?.id === currentTurn?.id && observed?.status !== 'running' ? observed ?? currentTurn : currentTurn;
   const running = turn?.status === 'running';
   const finishedTurn = turn && !running ? turn.id : undefined;
+  const latestReview = reviews.find(review => review.id === finishedTurn) ?? reviews[0];
   const preview = live?.id === turn?.id && live?.id !== savedTurn ? live : undefined;
 
   useEffect(() => {
@@ -475,6 +532,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
         setLive(state.live);
         setObserved(state.turn);
         keepReading = state.turn.status === 'running';
+        if (!keepReading && currentTurn?.status === 'running') void refresh();
       } catch { /* A temporary connection error is retried while the chat is open. */ }
       finally {
         if (keepReading && !controller.signal.aborted) timer = setTimeout(receive, 180);
@@ -560,7 +618,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
           disabled={loading || running} onClick={() => setRevision(value => value + 1)}><RefreshCw size={14} /></button>}
       </div>
     </div>
-    {showDiff ? <NativeDiffPanel path={nativePath} finishedTurn={finishedTurn} /> : <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}
+    {showDiff ? <NativeDiffPanel path={nativePath} finishedTurn={finishedTurn} refresh={refresh} /> : <div className="timeline conversation-messages" ref={timeline} role="region" aria-label="Conversation" tabIndex={0} aria-busy={loading}
       onScroll={event => {
         const view = event.currentTarget;
         followLive.current = view.scrollHeight - view.scrollTop - view.clientHeight < 54;
@@ -577,6 +635,11 @@ function NativeSessionDetail({ session, project, expand, activeTurn, refresh }: 
         {preview.replies.map(item => <article className="event agent live-reply" key={item.id}>
           <strong className="event-label">{label}</strong><p>{item.text}</p></article>)}
       </>}
+      {!running && <details className="chat-diff-card" onToggle={event => setInlineDiff(event.currentTarget.open)}>
+        <summary><GitPullRequest size={16} /> {latestReview ? `Review diff · ${fileLabel(latestReview.files)} changed` : 'View changes saved in this chat'}</summary>
+        {inlineDiff && <NativeDiffPanel key={latestReview?.id} path={nativePath} initialTurn={latestReview?.id}
+          finishedTurn={finishedTurn} refresh={refresh} />}
+      </details>}
     </div>}
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
       <div className="composer-controls">
@@ -759,8 +822,21 @@ function App() {
   const attention = data?.runs.filter(needsAttention) ?? [];
   const selected = data?.runs.find(run => run.id === selection?.runId);
   const selectedNative = data?.nativeSessions?.find(session => session.id === selection?.runId);
+  const nativeReviews = data?.nativeReviews ?? [];
+  const reviewsForChat = selectedNative ? nativeReviews.filter(review => review.sessionId === selectedNative.id) : [];
+  const nativeById = new Map(data?.nativeSessions?.map(session => [session.id, session]));
+  const inboxEntries: InboxEntry[] = [
+    ...attention.map((run): InboxEntry => ({ kind: 'run', run })),
+    ...nativeReviews.flatMap((review): InboxEntry[] => {
+      const session = nativeById.get(review.sessionId);
+      return !review.reviewedAt && session ? [{ kind: 'native', session, review }] : [];
+    }),
+  ];
+  const entryTime = (entry: InboxEntry) => entry.kind === 'native' ? entry.review.at : entry.run.updated;
+  inboxEntries.sort((left, right) => entryTime(right) - entryTime(left));
+  const selectedReview = reviewsForChat.find(review => review.id === selection?.reviewTurnId);
   const projectSessions: ProjectSession[] = [...data?.runs ?? [], ...data?.nativeSessions ?? []];
-  const readyForReview = selected?.status === 'review' ? selected : attention.find(run => run.status === 'review');
+  const readyForReview = inboxEntries.find(entry => entry.kind === 'native' || entry.run.status === 'review');
 
   function go(next: Page) { setPage(next); setError(''); }
   function showActivity(next: Selection) {
@@ -779,6 +855,17 @@ function App() {
       return;
     }
     showActivity({ agent: run.agent, runId: run.id, tab });
+  }
+  function openInboxEntry(entry: InboxEntry, review = false) {
+    if (entry.kind === 'run') {
+      openRun(entry.run, review ? 'diff' : 'activity');
+      return;
+    }
+    go('inbox');
+    setSelection({ agent: entry.session.agent, runId: entry.session.id, tab: 'diff', reviewTurnId: entry.review.id });
+    if (window.matchMedia('(max-width: 790px)').matches) {
+      requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'start' }));
+    }
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
   function newRun(agent?: Agent) {
@@ -821,7 +908,7 @@ function App() {
     <header className="topbar">
       <nav aria-label="Main navigation">{nav.map(({ id, label, icon: Icon }) => <button key={id}
         className={page === id ? 'current' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
-        <Icon size={18} /><span>{label}</span>{id === 'inbox' && attention.length > 0 && <span className="nav-count">{attention.length}</span>}
+        <Icon size={18} /><span>{label}</span>{id === 'inbox' && inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}
       </button>)}</nav>
       <button className="primary new-run" disabled={!data} onClick={() => newRun()}><Plus size={19} /> New run</button>
     </header>
@@ -848,7 +935,7 @@ function App() {
                 </div>
                 {selected && selection ? <RunDetail key={selected.id} run={selected} revision={revision} tab={selection.tab} refresh={refresh}
                   setTab={tab => setSelection({ ...selection, tab })} /> : selectedNative
-                    ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} refresh={refresh}
+                    ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} reviews={reviewsForChat} refresh={refresh}
                       project={data.projects.find(project => project.id === selectedNative.projectId)} expand={() => go('projects')} />
                     : <div className="empty activity-empty">
                     <span className="empty-icon"><Activity size={22} /></span>
@@ -857,19 +944,32 @@ function App() {
               </section>
 
               <section className="panel inbox-panel" aria-label="Inbox">
-                <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{attention.length > 0 && <span className="nav-count">{attention.length}</span>}</div>
-                  {attention.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
+                <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}</div>
+                  {inboxEntries.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
                 </div>
-                <div className="inbox-body"><RunRows runs={attention.slice(0, 4)} open={openRun} data={data} inbox compact /></div>
-                {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openRun(readyForReview, 'diff')}>
+                <div className="inbox-body"><InboxRows entries={inboxEntries.slice(0, 4)} open={openInboxEntry} projects={data.projects} compact /></div>
+                {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openInboxEntry(readyForReview, true)}>
                   <GitPullRequest size={18} /> Review diff <ChevronRight size={17} />
                 </button></div>}
               </section>
             </div>
-          </> : data && (page === 'inbox' || page === 'runs') ? <>
-            <div className="page-heading"><div><h1>{page === 'inbox' ? 'Inbox' : 'Sessions'}</h1><p>{page === 'inbox' ? 'Answer questions, investigate failures, and review results.' : 'Open and archived sessions by repository.'}</p></div></div>
-            <section className="panel">{page === 'inbox' ? <RunRows runs={attention} open={openRun} data={data} inbox />
-              : <ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />}</section>
+          </> : data && page === 'inbox' ? <>
+            <div className="page-heading"><div><h1>Inbox</h1><p>Answer questions, investigate failures, and review results.</p></div></div>
+            <div className={selectedReview ? 'project-review-grid' : undefined}>
+              <section className="panel project-panel" aria-label="Inbox items">
+                <div className="inbox-body"><InboxRows entries={inboxEntries} open={openInboxEntry} projects={data.projects} /></div>
+              </section>
+              {selectedReview && selectedNative && <section className="panel inbox-review" ref={activityBox} aria-label="Follow-up diff">
+                <div className="panel-head"><div><AgentIcon agent={selectedNative.agent} small /><h2 title={selectedNative.title}>{selectedNative.title}</h2></div>
+                  <button className="icon-button" aria-label="Close diff review" onClick={() => setSelection(undefined)}><X size={19} /></button></div>
+                <NativeDiffPanel key={selectedReview.id} path={'/native-sessions/' + encodeURIComponent(selectedNative.id)}
+                  initialTurn={selectedReview.id} refresh={refresh} />
+              </section>}
+            </div>
+          </> : data && page === 'runs' ? <>
+            <div className="page-heading"><div><h1>Sessions</h1><p>Open and archived sessions by repository.</p></div></div>
+            <section className="panel"><ProjectSessions projects={data.projects} sessions={projectSessions} selected={selected ?? selectedNative}
+              open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} /></section>
           </> : data && page === 'projects' ? <>
             <div className="page-heading"><div><h1>Projects</h1><p>Browse agent chats by repository or working folder.</p></div>
               <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button></div>
@@ -879,7 +979,7 @@ function App() {
                   open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} searchable />
               </section>
               <section className="panel activity-panel" ref={activityBox} aria-label="Chat history">
-                {selectedNative ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} refresh={refresh}
+                {selectedNative ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} reviews={reviewsForChat} refresh={refresh}
                   project={data.projects.find(project => project.id === selectedNative.projectId)} />
                   : <div className="empty activity-empty"><span className="empty-icon"><Activity size={22} /></span>
                     <strong>Select a chat</strong><p>Expand a project to review its sessions.</p></div>}

@@ -62,7 +62,7 @@ export async function snapshotNativeWorktree(cwd: string) {
   }
 }
 
-type FileEdit = { path?: string; diff?: string };
+type FileEdit = { path?: string; diff?: string; kind?: { type?: string; move_path?: string | null } };
 type RecordedTurn = { items: { type: string; status?: string; changes?: FileEdit[] }[] };
 
 export async function recordedNativeDiff(session: NativeSession): Promise<Diff> {
@@ -109,9 +109,32 @@ export async function recordedNativeDiff(session: NativeSession): Promise<Diff> 
   let size = 0;
   let truncated = false;
   for (const edit of edits) {
-    if (typeof edit.diff !== 'string' || !edit.diff || typeof edit.path !== 'string') continue;
-    const path = (edit.path.startsWith('/') ? relative(session.cwd, edit.path) : edit.path).replace(/[\r\n]/g, ' ');
-    const section = '--- ' + path + '\n+++ ' + path + '\n' + edit.diff + '\n';
+    if (typeof edit.diff !== 'string' || typeof edit.path !== 'string') continue;
+    const relativePath = (path: string) => path.startsWith('/') ? relative(session.cwd, path) : path;
+    const oldPath = relativePath(edit.path);
+    const move = edit.kind?.move_path || undefined;
+    const path = move ? relativePath(move) : oldPath;
+    const adding = edit.kind?.type === 'add';
+    const deleting = edit.kind?.type === 'delete';
+    let body = edit.diff.replace(/\r\n/g, '\n');
+    if (adding || deleting) {
+      if (body) {
+        const lines = body.replace(/\n$/, '').split('\n');
+        const range = adding ? `-0,0 +1,${lines.length}` : `-1,${lines.length} +0,0`;
+        body = `@@ ${range} @@\n` + lines.map(line => (adding ? '+' : '-') + line).join('\n');
+        if (!edit.diff.endsWith('\n')) body += '\n\\ No newline at end of file';
+      } else body = adding ? 'Empty file added' : 'Empty file deleted';
+    } else if (move) {
+      const moveNote = '\n\nMoved to: ' + move;
+      if (body.endsWith(moveNote)) body = body.slice(0, -moveNote.length);
+    }
+    if (!body && !move) continue;
+    const from = adding ? '/dev/null' : JSON.stringify('a/' + oldPath);
+    const to = deleting ? '/dev/null' : JSON.stringify('b/' + path);
+    // The provider can return either an entire patch or a hunk without a file header.
+    const section = body.startsWith('diff --git ') && !adding && !deleting ? body + (body.endsWith('\n') ? '' : '\n')
+      : `diff --git ${JSON.stringify('a/' + oldPath)} ${JSON.stringify('b/' + path)}\n` +
+        `--- ${from}\n+++ ${to}\n` + (body.startsWith('--- ') ? body.split('\n').slice(2).join('\n') : body) + '\n';
     paths.add(path);
     sections.push(section.slice(0, limit - size));
     size += section.length;

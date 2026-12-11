@@ -33,9 +33,11 @@ export const isNativeSession = (session: ProjectSession): session is NativeSessi
 export type State = {
   projects: Project[]; mcps: Mcp[]; runs: Run[]; nativeSessions: NativeSession[]; nativeSessionsLoading?: boolean;
   nativeTurns?: Record<string, NativeTurn>;
+  nativeReviews: NativeReview[];
   providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };
-export type NativeDiff = { turns: { id: string; at: number }[]; selected: string; diff: Diff };
+export type NativeReview = { id: string; sessionId: string; at: number; files: number; reviewedAt?: number };
+export type NativeDiff = { turns: NativeReview[]; selected: string; diff: Diff };
 
 export const canBulkArchive = (run: Run) => !run.archivedAt && run.status !== 'running' && run.status !== 'waiting';

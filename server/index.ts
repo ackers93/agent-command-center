@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
+import { agents, canBulkArchive, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
@@ -38,9 +38,31 @@ db.exec(`
   CREATE INDEX IF NOT EXISTS log_run ON logs(run, id);
   CREATE TABLE IF NOT EXISTS native_diffs (
     session TEXT NOT NULL, turn TEXT NOT NULL, at INTEGER NOT NULL, value TEXT NOT NULL,
+    files INTEGER NOT NULL DEFAULT 0, reviewed_at INTEGER,
     PRIMARY KEY(session, turn)
   );
 `);
+const diffColumns = new Set(db.prepare('PRAGMA table_info(native_diffs)').all().map(column => column.name));
+if (!diffColumns.has('reviewed_at')) db.exec('ALTER TABLE native_diffs ADD COLUMN reviewed_at INTEGER');
+function diffFileCount(diff: Diff) {
+  return diff.status.split('\n').filter(line => line.trim()).length || Number(!!diff.patch.trim());
+}
+if (!diffColumns.has('files')) {
+  db.exec('BEGIN');
+  try {
+    db.exec('ALTER TABLE native_diffs ADD COLUMN files INTEGER NOT NULL DEFAULT 0');
+    const updateFiles = db.prepare('UPDATE native_diffs SET files=? WHERE session=? AND turn=?');
+    const previous = db.prepare('SELECT session, turn, value FROM native_diffs').all() as { session: string; turn: string; value: string }[];
+    for (const row of previous) updateFiles.run(diffFileCount(JSON.parse(row.value) as Diff), row.session, row.turn);
+    db.exec('COMMIT');
+  } catch (error) {
+    db.exec('ROLLBACK');
+    throw error;
+  }
+}
+
+const nativeReviewFields = 'turn AS id, session AS sessionId, at, files, reviewed_at AS reviewedAt';
+const listNativeReviews = () => db.prepare(`SELECT ${nativeReviewFields} FROM native_diffs WHERE files > 0 ORDER BY at DESC`).all() as NativeReview[];
 
 type SavedProject = Omit<Project, 'historyOnly'>;
 const listProjects = () => db.prepare('SELECT * FROM projects ORDER BY name').all() as SavedProject[];
@@ -326,7 +348,7 @@ app.get('/api/state', () => {
   syncNativeTitles(runs);
   void syncNativeCatalog();
   return { ...mergeNativeCatalog(nativeCatalog, listProjects(), runs), mcps: listMcps(), runs, providers,
-    nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns) };
+    nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns), nativeReviews: listNativeReviews() };
 });
 app.post('/api/providers/refresh', async () => { await refreshProviders(); return providers; });
 app.get('/api/events', (req, reply) => {
@@ -492,8 +514,8 @@ app.get('/api/native-sessions/:id/diff', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
   const { turn } = z.object({ turn: z.union([z.uuid(), z.literal('recorded')]).optional() }).parse(req.query);
   const session = getNativeSession(id);
-  const turns = db.prepare('SELECT turn AS id, at FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20').all(id) as { id: string; at: number }[];
-  const selected = turn ?? turns[0]?.id ?? 'recorded';
+  const turns = db.prepare(`SELECT ${nativeReviewFields} FROM native_diffs WHERE session=? ORDER BY at DESC`).all(id) as NativeReview[];
+  const selected = turn ?? turns.find(candidate => candidate.files > 0)?.id ?? turns[0]?.id ?? 'recorded';
   reply.header('Cache-Control', 'no-store');
   if (selected === 'recorded') {
     try { return { turns, selected, diff: await recordedNativeDiff(session) }; }
@@ -502,6 +524,15 @@ app.get('/api/native-sessions/:id/diff', async (req, reply) => {
   const row = db.prepare('SELECT value FROM native_diffs WHERE session=? AND turn=?').get(id, selected) as { value: string } | undefined;
   if (!row) throw new AppError(404, 'This follow-up has no saved diff.');
   return { turns, selected, diff: JSON.parse(row.value) as Diff };
+});
+
+app.post('/api/native-sessions/:id/diffs/:turn/review', req => {
+  const { id, turn } = nativeId.extend({ turn: z.uuid() }).parse(req.params);
+  const result = db.prepare('UPDATE native_diffs SET reviewed_at=COALESCE(reviewed_at, ?) WHERE session=? AND turn=? AND files>0')
+    .run(Date.now(), id, turn);
+  if (!result.changes) throw new AppError(404, 'This follow-up has no diff to review.');
+  changed();
+  return { ok: true };
 });
 
 app.get('/api/native-sessions/:id/live', async (req, reply) => {
@@ -564,8 +595,10 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
         try {
           live.activity = 'Capturing worktree changes…';
           const diff = await snapshot.finish();
-          db.prepare('INSERT INTO native_diffs VALUES (?, ?, ?, ?)').run(id, turn.id, Date.now(), JSON.stringify(diff));
-          db.prepare('DELETE FROM native_diffs WHERE session=? AND turn NOT IN (SELECT turn FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20)').run(id, id);
+          db.prepare('INSERT INTO native_diffs (session, turn, at, value, files) VALUES (?, ?, ?, ?, ?)')
+            .run(id, turn.id, Date.now(), JSON.stringify(diff), diffFileCount(diff));
+          db.prepare(`DELETE FROM native_diffs WHERE session=? AND (files=0 OR reviewed_at IS NOT NULL)
+            AND turn NOT IN (SELECT turn FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20)`).run(id, id);
         } catch { /* Native recorded edits can still be reviewed where available. */ }
         finally { await snapshot.discard().catch(() => {}); }
       }

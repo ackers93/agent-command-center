@@ -270,13 +270,39 @@ code { font-size: .82em; }
 .composer-extra { justify-self: end; font-size: 15px; }
 .stop-button:hover:not(:disabled) { background: var(--waiting-bg); color: var(--waiting); }
 .queued { max-height: 36px; overflow: auto; }
-.diff-panel { display: grid; align-content: start; gap: 7px; }
+.diff-panel { display: flex; flex-direction: column; gap: 7px; }
+.diff-panel > * { flex-shrink: 0; }
 .diff-header { display: flex; min-width: 0; justify-content: space-between; align-items: center; gap: 7px; }
 .diff-header small { display: block; overflow-wrap: anywhere; }
 .native-diff select { min-width: 0; margin: 0; }
 .native-diff .diff-header button { flex-shrink: 0; }
-.patch { margin: 0; border: 1px solid var(--line); overflow: auto; width: 100%; font-size: 12px; line-height: 1.5; }
-.patch span { display: inline-block; min-width: 100%; padding: 0 6px; }
+.native-review-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+.native-review-actions span, .chat-diff-card > summary { display: flex; align-items: center; gap: 6px; }
+.chat-diff-card { flex: 0 0 auto; border: 1px solid var(--line); background: var(--inset); padding: 6px 8px; }
+.chat-diff-card > summary { cursor: pointer; }
+.chat-diff-card > summary::after { content: '▸'; margin-left: auto; }
+.chat-diff-card[open] > summary::after { content: '▾'; }
+.chat-diff-card[open] > summary { margin-bottom: 8px; }
+.chat-diff-card .diff-panel { overflow: visible; }
+.inbox-review > .native-diff { padding: 8px; }
+.inbox-review .panel-head h2 { overflow: hidden; text-overflow: ellipsis; }
+.diff-files { display: flex; flex-direction: column; gap: 6px; min-width: 0; }
+.diff-file { border: 1px solid var(--line); min-width: 0; }
+.diff-file > summary { display: flex; align-items: center; gap: 6px; padding: 6px 8px; cursor: pointer; background: var(--inset); }
+.diff-file > summary svg { flex-shrink: 0; }
+.diff-file[open] > summary { border-bottom: 1px solid var(--line); }
+.diff-file[open] > summary svg { transform: rotate(90deg); }
+.diff-filename { flex: 1; min-width: 0; overflow-wrap: anywhere; font-family: ui-monospace, monospace; font-size: 12px; }
+.diff-count { white-space: nowrap; font-family: ui-monospace, monospace; font-size: 12px; }
+.diff-count > :first-child { color: var(--ready); }
+.diff-count > :last-child { color: var(--waiting); }
+.diff-no-lines { padding: 6px 8px; }
+.patch { margin: 0; overflow-x: auto; width: 100%; font-size: 12px; line-height: 1.55; }
+.patch-lines { width: max-content; min-width: 100%; }
+.patch-row { display: flex; white-space: pre; min-height: 1.55em; padding-right: 8px; }
+.patch-row.meta, .patch-row.hunk { padding-left: 8px; }
+.patch-number { width: 5ch; text-align: right; padding-right: .8ch; opacity: .75; user-select: none; }
+.patch-sign { width: 2.5ch; text-align: center; user-select: none; }
 .patch .added { background: var(--ready-bg); color: var(--ready); }
 .patch .removed { background: var(--waiting-bg); color: var(--waiting); }
 .patch .meta, .patch .hunk { background: var(--quiet-bg); color: var(--quiet); }

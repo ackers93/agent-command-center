@@ -71,9 +71,11 @@ streams into the chat while the agent works. The chat also shows tool activity
 as it happens. The reply is saved in the same conversation. Wait for any turn already running in the
 original app to finish before sending a follow-up here.
 
-Open **Diff** on a native chat to review changes captured in its Git worktree
-during a dashboard follow-up. The dashboard keeps the latest 20 captures per
-chat. **Edits saved by the agent** shows available patches from earlier Codex
+Open the change card beneath the conversation or select **Diff** on a native
+chat. A follow-up with captured changes appears in **Inbox**. Select its item
+to open that turn's patch and **Mark reviewed** to clear it from the inbox.
+The dashboard keeps the latest 20 captures per chat and any older unreviewed
+diffs. **Edits saved by the agent** shows available patches from earlier Codex
 turns and text replacements recorded in Claude Code. The worktree capture
 includes edits made by other apps during the same follow-up.
 
