@@ -3,7 +3,6 @@
   font-family: "Pixelify Sans", ui-monospace, monospace;
   font-size: 16px;
   font-synthesis: none;
-  --scene: url('/meadow-day.jpg');
   --fallback: #71896a;
   --ink: #29291a;
   --muted: #57503a;
@@ -39,7 +38,6 @@
 @media (prefers-color-scheme: dark) {
   :root {
     color-scheme: dark;
-    --scene: url('/ridge-night.jpg');
     --fallback: #1c2639;
     --ink: #f4dfc4;
     --muted: #c6aa9f;
@@ -93,15 +91,14 @@ code { font-size: .82em; }
   min-height: 100svh;
   padding: clamp(14px, 4.5svh, 48px) clamp(14px, 3.35vw, 62px) clamp(20px, 9.7svh, 108px);
 }
-.app::before {
-  content: '';
+.scene-backdrop {
   position: fixed;
   z-index: -1;
   inset: 0;
-  background: var(--fallback) var(--scene) center center / cover no-repeat;
+  background: var(--fallback) var(--scene-wide) var(--scene-position, center) / cover no-repeat;
   pointer-events: none;
 }
-.topbar, .panel, .subpage-content, dialog {
+.topbar, .panel, .subpage-content, .background-picker, dialog {
   border: 2px solid var(--edge);
   border-radius: 8px 3px;
   box-shadow: 0 0 0 1px var(--shadow), inset 0 0 0 1px var(--highlight), 0 4px 0 color-mix(in srgb, var(--shadow) 55%, transparent);
@@ -475,16 +472,11 @@ legend { margin-bottom: 5px; }
 }
 
 @media (orientation: portrait) {
-  :root { --scene: url('/meadow-day-portrait.jpg'); }
   .app { padding: clamp(12px, 2.2svh, 32px) clamp(12px, 2.4vw, 36px) clamp(16px, 2.2svh, 36px); }
-  .app::before { background-position: center top; }
+  .scene-backdrop { background-image: var(--scene-portrait); background-position: center top; }
   .main-overview { padding-top: clamp(80px, 28svh, 520px); }
   .main-subpage { padding-top: clamp(12px, 2svh, 28px); }
   .topbar nav button { gap: 6px; padding-inline: clamp(7px, 1.15vw, 16px); }
-}
-
-@media (orientation: portrait) and (prefers-color-scheme: dark) {
-  :root { --scene: url('/ridge-night-portrait.jpg'); }
 }
 
 @media (orientation: portrait) and (min-width: 791px) {
@@ -513,4 +505,66 @@ legend { margin-bottom: 5px; }
 @media (orientation: portrait) and (max-width: 560px) {
   .topbar { flex-wrap: wrap; justify-content: flex-end; }
   .topbar nav { flex-basis: 100%; flex-wrap: wrap; }
+}
+
+.background-picker {
+  display: grid;
+  align-self: flex-end;
+  gap: 3px;
+  width: 184px;
+  max-width: 100%;
+  margin-top: 8px;
+  padding: 7px 10px 6px;
+  background: var(--nav);
+  font-size: 15px;
+}
+.background-name { display: flex; align-items: center; gap: 7px; line-height: 1.2; }
+.background-name svg { color: var(--muted); }
+.background-slider { position: relative; display: grid; height: 26px; --thumb-size: 18px; }
+.background-slider::before {
+  content: '';
+  position: absolute;
+  inset: 5px 0;
+  border: 1px solid var(--line);
+  border-radius: 5px 2px;
+  background: linear-gradient(to right, var(--button) var(--scene-progress), transparent 0) center / calc(100% - var(--thumb-size)) 100% no-repeat, var(--inset);
+  pointer-events: none;
+}
+.background-stops {
+  position: absolute;
+  inset: 0 calc((var(--thumb-size) - 4px) / 2);
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  pointer-events: none;
+}
+.background-stops > span { width: 4px; height: 4px; border-radius: 1px; background: var(--muted); }
+.background-stops > .passed { background: var(--button-ink); }
+.background-slider input[type=range] {
+  position: relative;
+  appearance: none;
+  height: 100%;
+  margin: 0;
+  padding: 0;
+  border: 0;
+  background: transparent;
+  cursor: pointer;
+}
+.background-slider input[type=range]::-webkit-slider-thumb {
+  appearance: none;
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  border: 1px solid var(--edge);
+  border-radius: 5px 2px;
+  background: var(--highlight);
+  box-shadow: 0 1px 0 var(--shadow);
+}
+.background-slider input[type=range]::-moz-range-thumb {
+  box-sizing: border-box;
+  width: var(--thumb-size);
+  height: var(--thumb-size);
+  border: 1px solid var(--edge);
+  border-radius: 5px 2px;
+  background: var(--highlight);
+  box-shadow: 0 1px 0 var(--shadow);
 }

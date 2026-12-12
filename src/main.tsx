@@ -13,6 +13,7 @@ import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
 import { parsePatch } from './diff.ts';
 import { ChatImage, ReferencePicker, maxReferences, uploadReferences, type Reference } from './chat-images.tsx';
+import { Backgrounds } from './backgrounds.tsx';
 
 type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
@@ -1106,6 +1107,7 @@ function App() {
         <button className="primary new-run" disabled={!data} onClick={() => newSession('run')}><Plus size={19} /> New run</button>
       </div>
     </header>
+    <Backgrounds />
     <main className={page === 'overview' ? 'main-overview' : 'main-subpage'}>
       <div className={page === 'overview' ? 'content overview-content' : 'content subpage-content'}>
         {loadError && <p role="alert" className="error page-error">{loadError} <button onClick={() => void refresh()}>Retry</button></p>}
