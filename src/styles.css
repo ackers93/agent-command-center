@@ -473,3 +473,44 @@ legend { margin-bottom: 5px; }
   .project-review-grid { grid-template-columns: minmax(0, 1fr); }
   .project-review-grid > .project-panel { height: auto; }
 }
+
+@media (orientation: portrait) {
+  :root { --scene: url('/meadow-day-portrait.jpg'); }
+  .app { padding: clamp(12px, 2.2svh, 32px) clamp(12px, 2.4vw, 36px) clamp(16px, 2.2svh, 36px); }
+  .app::before { background-position: center top; }
+  .main-overview { padding-top: clamp(80px, 28svh, 520px); }
+  .main-subpage { padding-top: clamp(12px, 2svh, 28px); }
+  .topbar nav button { gap: 6px; padding-inline: clamp(7px, 1.15vw, 16px); }
+}
+
+@media (orientation: portrait) and (prefers-color-scheme: dark) {
+  :root { --scene: url('/ridge-night-portrait.jpg'); }
+}
+
+@media (orientation: portrait) and (min-width: 791px) {
+  .main-overview { display: flex; flex-direction: column; align-items: stretch; }
+  .overview-content { display: flex; flex: 1; flex-direction: column; }
+  .dashboard-grid {
+    flex: 1;
+    grid-template-columns: minmax(240px, 1fr) minmax(0, 2fr);
+    grid-template-rows: minmax(390px, 1fr) auto;
+  }
+  .dashboard-grid > .panel { height: auto; min-height: 0; }
+  .dashboard-grid > .project-panel, .dashboard-grid > .activity-panel { contain: size; }
+  .dashboard-grid > .inbox-panel { grid-column: 1 / -1; }
+  .dashboard-grid .inbox-body { max-height: 245px; }
+  .dashboard-grid .inbox-body .empty { min-height: 92px; }
+  .dashboard-grid .inbox-footer { align-self: end; border-top: 0; }
+  .project-review-grid > .panel { height: clamp(360px, 76svh, 1250px); }
+}
+
+@media (orientation: portrait) and (max-width: 790px) {
+  .main-overview { align-items: start; padding-top: clamp(45px, 12svh, 140px); }
+  .dashboard-grid > .activity-panel { height: clamp(300px, 51svh, 630px); }
+  .project-review-grid > .activity-panel, .project-review-grid > .inbox-review { height: clamp(340px, 68svh, 900px); }
+}
+
+@media (orientation: portrait) and (max-width: 560px) {
+  .topbar { flex-wrap: wrap; justify-content: flex-end; }
+  .topbar nav { flex-basis: 100%; flex-wrap: wrap; }
+}
