@@ -12,21 +12,23 @@ export type Run = {
   status: Status; updated: number; created: number; base: string | null; worktree: string;
   chatCwd?: string;
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
-  sessionId: string | null; mcps: Mcp[]; queued: string | null;
+  sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[];
 };
-export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system'; text: string; at: number };
+export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system' | 'image' | 'reference'; text: string; at: number };
 export type NativeSession = {
   id: string; projectId: string; agent: 'claude' | 'codex'; sessionId: string;
   title: string; cwd: string; updated: number; archivedAt?: number; source: 'native';
 };
 export type NativeConversation = {
-  messages: { role: 'user' | 'assistant'; text: string }[];
+  messages: { role: 'user' | 'assistant' | 'image' | 'reference'; text: string }[];
   older?: string;
 };
-export type NativeTurn = { id: string; status: 'running' | 'completed' | 'failed' | 'stopped'; error?: string };
+export type NativeTurn = { id: string; status: 'running' | 'completed' | 'failed' | 'stopped'; error?: string; notStarted?: true };
 export type NativeLiveTurn = {
   id: string; prompt: string; activity: string;
   replies: { id: string; text: string }[];
+  images?: string[];
+  references?: string[];
 };
 export type ProjectSession = Run | NativeSession;
 export const isNativeSession = (session: ProjectSession): session is NativeSession => 'source' in session;

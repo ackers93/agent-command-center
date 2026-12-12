@@ -71,7 +71,7 @@ export function nativeClaudeResume(sessionId: string) {
   return { args, env: signedInEnv() };
 }
 
-export function invocation(run: Run, prompt: string) {
+export function invocation(run: Run, prompt: string, referencePaths: string[] = []) {
   const env = signedInEnv();
   if (run.base === null || run.chatCwd) env.GIT_CEILING_DIRECTORIES = dirname(run.chatCwd ?? run.worktree);
   const missing = run.mcps.find(server => server.tokenEnv && !env[server.tokenEnv]);
@@ -95,6 +95,7 @@ export function invocation(run: Run, prompt: string) {
     }
     if (run.sessionId) args.push('resume', run.sessionId);
     if (run.base === null || run.chatCwd) args.push('--skip-git-repo-check');
+    for (const path of referencePaths) args.push('--image', path);
     args.push('--', prompt);
     return { args, env };
   }

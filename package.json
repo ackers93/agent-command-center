@@ -11,6 +11,7 @@
     "build": "tsc --noEmit && vite build",
     "start": "node --experimental-strip-types server/index.ts",
     "test": "node --test server/*.test.ts",
+    "codex:shared": "codex app-server daemon start && open -b com.openai.codex --env \"CODEX_APP_SERVER_WS_URL=ws+unix://${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock:/\"",
     "gemini:login": "if command -v gemini >/dev/null; then exec gemini; else exec ./.local/providers/node_modules/.bin/gemini; fi"
   },
   "dependencies": {
@@ -21,12 +22,14 @@
     "lucide-react": "^0.468.0",
     "react": "^19.1.0",
     "react-dom": "^19.1.0",
+    "ws": "^8.23.2",
     "zod": "^4.0.0"
   },
   "devDependencies": {
     "@types/node": "^24.0.0",
     "@types/react": "^19.1.0",
     "@types/react-dom": "^19.1.0",
+    "@types/ws": "^8.18.2",
     "@vitejs/plugin-react": "^5.0.0",
     "typescript": "^5.9.0",
     "vite": "^7.0.0"

@@ -23,6 +23,8 @@ if (args[0] === 'auth' || args[0] === 'login') {
   process.exit();
 }
 const sid = '6f302892-8cbe-4c7a-9d26-ae26a2984cf7';
+const samplePng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+const editedPng = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGNgYPgPAAEDAQAIicLsAAAAAElFTkSuQmCC', 'base64');
 const externalClaudeId = '25bd7b05-e7b3-4799-bfbe-ea6cb551ca55';
 const externalCodexId = 'dd0c4b80-9768-4339-b810-533c58d3ce0a';
 const joinPath = require('node:path').join;
@@ -83,6 +85,9 @@ if (name === 'codex' && args[0] === 'app-server') {
     if (request.method === 'thread/resume' && request.params.threadId === external) {
       if (request.params.cwd !== process.env.VILLAGE_NATIVE_CHECKOUT ||
           process.cwd() !== fs.realpathSync(process.env.VILLAGE_NATIVE_CHECKOUT)) throw new Error('Wrong native workspace');
+      if (fs.existsSync(joinPath(process.env.CODEX_HOME, 'native-writer-lock'))) return print({
+        id: request.id, error: { code: -32603, message: 'thread ' + external + ' already has an active writer' },
+      });
       return print({ id: request.id, result: { thread: { id: external } } });
     }
     if (request.method === 'turn/start' && request.params.threadId === external) {
@@ -92,6 +97,17 @@ if (name === 'codex' && args[0] === 'app-server') {
       print({ id: request.id, result: { turn: { id: turnId, status: 'inProgress' } } });
       notify('turn/started', { turn: { id: turnId, status: 'inProgress' } });
       if (prompt === 'wait for stop') return;
+      if (prompt.startsWith('Native image edit')) {
+        const reference = request.params.input.find(item => item.type === 'localImage');
+        if (!reference || !fs.existsSync(reference.path)) throw new Error('Native image reference was not passed');
+        const image = { type: 'imageGeneration', id: 'native-generated', status: 'completed', result: samplePng.toString('base64') };
+        fs.writeFileSync(codexFollowup, JSON.stringify([
+          { type: 'userMessage', content: request.params.input }, image, { type: 'agentMessage', text: 'Edited the native image' },
+        ]));
+        notify('item/completed', { item: image });
+        notify('turn/completed', { turn: { id: turnId, status: 'completed' } });
+        return;
+      }
       notify('item/started', { item: { type: 'commandExecution', id: 'tool-id', command: 'private command metadata' } });
       setTimeout(() => {
         notify('item/agentMessage/delta', { itemId: 'reply-id', delta: 'Reply in' });
@@ -195,6 +211,16 @@ const send = () => {
   const response = text + '\\nSESSION_TITLE: Fixture ' + name;
   if (name === 'claude') print({ type: 'assistant', message: { content: [{ type: 'text', text: response }] } });
   if (name === 'codex') print({ type: 'item.completed', item: { type: 'agent_message', text: response } });
+  if (name === 'codex' && prompt.startsWith('Generate image fixture')) {
+    const path = args[args.indexOf('--image') + 1];
+    if (!args.includes('--image') || !fs.readFileSync(path).subarray(0, 8).equals(samplePng.subarray(0, 8))) {
+      throw new Error('Codex did not receive the local image');
+    }
+    const directory = joinPath(process.env.CODEX_HOME, 'generated_images', sid);
+    fs.mkdirSync(directory, { recursive: true });
+    const editing = prompt.includes('edit');
+    fs.writeFileSync(joinPath(directory, editing ? 'edit.png' : 'first.png'), editing ? editedPng : samplePng);
+  }
 };
 if (prompt.includes('long turn')) setInterval(send, 1000);
 else setTimeout(send, 220);
@@ -564,6 +590,55 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       assert.match(diff.patch, new RegExp('\\+Finished ' + chat.agent));
       assert.doesNotMatch(diff.patch, /earlier-note/);
     }));
+
+    const png = Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAIAAACQd1PeAAAADElEQVR4nGP4z8AAAAMBAQDJ/pLvAAAAAElFTkSuQmCC', 'base64');
+    const upload = await fetch(origin + '/api/images', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: png });
+    assert.equal(upload.status, 201);
+    const reference = (await upload.json() as { id: string }).id;
+    const spoofed = await fetch(origin + '/api/images', { method: 'POST', headers: { 'Content-Type': 'image/png' }, body: '<svg />' });
+    assert.equal(spoofed.status, 400);
+    const imageChat = await request<Run>('/chats', {
+      agent: 'codex', task: 'Generate image fixture', mcpIds: [mcp.id], references: [reference],
+    });
+    const originalImageChat = await waitStatus(imageChat.id, 'reviewed');
+    const imageLogs = () => request<Log[]>('/runs/' + imageChat.id + '/logs');
+    const firstResult = (await imageLogs()).find(event => event.kind === 'image');
+    assert.ok(firstResult);
+    assert.ok((await imageLogs()).some(event => event.kind === 'reference' && event.text === reference));
+    const preview = await fetch(origin + '/api/images/' + firstResult.text);
+    assert.equal(preview.headers.get('Content-Type'), 'image/png');
+    assert.deepEqual(Buffer.from(await preview.arrayBuffer()), png);
+    await request('/runs/' + imageChat.id + '/follow-up', { prompt: 'Generate image fixture edit', references: [firstResult.text] });
+    const editedChat = await waitStatus(imageChat.id, 'reviewed');
+    assert.equal(editedChat.sessionId, originalImageChat.sessionId);
+    const results = (await imageLogs()).filter(event => event.kind === 'image');
+    assert.equal(results.length, 2);
+    assert.notEqual(results[0].text, results[1].text);
+    assert.ok((await imageLogs()).some(event => event.kind === 'reference' && event.text === firstResult.text));
+
+    const imageFollowup = { prompt: 'Native image edit', references: [reference] };
+    const lock = join(codexHome, 'native-writer-lock');
+    await writeFile(lock, '');
+    const blockedEdit = await request<NativeTurn>(stopPath + '/follow-up', imageFollowup);
+    const failedEdit = await eventually(async () => {
+      const turn = (await state()).nativeTurns?.[outsideCodex.id];
+      return turn?.id === blockedEdit.id && turn.status === 'failed' ? turn : undefined;
+    });
+    assert.equal(failedEdit.notStarted, true);
+    assert.match(failedEdit.error ?? '', /This chat is in use in a separate Codex connection/);
+    assert.ok(!(await conversation(outsideCodex.id)).messages.some(message => message.text === imageFollowup.prompt));
+    await rm(lock);
+
+    const nativeEdit = await request<NativeTurn>(stopPath + '/follow-up', imageFollowup);
+    await eventually(async () => {
+      const turn = (await state()).nativeTurns?.[outsideCodex.id];
+      return turn?.id === nativeEdit.id && turn.status === 'completed' ? turn : undefined;
+    });
+    const nativeImages = (await conversation(outsideCodex.id)).messages;
+    assert.ok(nativeImages.some(message => message.role === 'reference' && message.text === reference));
+    const nativeResult = nativeImages.find(message => message.role === 'image');
+    assert.ok(nativeResult);
+    assert.equal((await fetch(origin + '/api/images/' + nativeResult.text)).status, 200);
   } finally {
     if (server && server.exitCode === null) {
       server.kill('SIGTERM');

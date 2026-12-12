@@ -66,6 +66,12 @@ When the chat is idle, choose **Attach repo** to continue that same conversation
 with a repository. The chat moves under the project's history, and future
 repository edits go into a separate Git worktree for diff review.
 
+In a Codex chat, ask Codex to generate an image using its built-in tool, or
+use **Attach reference images** to include local PNG, JPEG, or WebP files.
+Generated images appear in the conversation. Choose **Use as reference** on a
+result to ask for a specific edit in the same chat. This uses the installed
+Codex agent and your existing sign-in, including in standalone chats.
+
 Expand a repository or working folder under **Projects** to view its sessions.
 Chats from scratch folders and old checkout paths are grouped under **Other
 chat history**. Chats started directly in `~/Desktop/code` stay under **code**.
@@ -84,6 +90,19 @@ The dashboard uses the installed agent and its existing sign-in, and the reply
 streams into the chat while the agent works. The chat also shows tool activity
 as it happens. The reply is saved in the same conversation. Wait for any turn already running in the
 original app to finish before sending a follow-up here.
+
+### Keep a Codex chat open in both apps
+
+For native Codex chats already open on the local Codex App Server, the
+dashboard sends follow-ups through that same server. It uses the chat's
+existing settings and streams replies and generated images as before.
+
+If Codex Desktop launched with its own private connection, finish any work
+and quit it once before switching. From this project, run
+`npm run codex:shared` to open Codex Desktop on the local shared server,
+then open the same chat in Codex. Use that launch command whenever you reopen
+Codex Desktop and want to share its open chats with the dashboard. The
+shared launch uses Codex Desktop's experimental App Server override.
 
 Open the change card beneath the conversation or select **Diff** on a native
 chat. A follow-up with captured changes appears in **Inbox**. Select its item

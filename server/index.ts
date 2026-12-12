@@ -2,8 +2,8 @@ import Fastify from 'fastify';
 import fastifyStatic from '@fastify/static';
 import { spawn, type ChildProcess } from 'node:child_process';
 import { randomUUID } from 'node:crypto';
-import { existsSync } from 'node:fs';
-import { mkdir, mkdtemp, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
+import { constants, existsSync } from 'node:fs';
+import { mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
 import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
@@ -17,15 +17,17 @@ import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
 import { readNativeConversation } from './native-conversation.ts';
-import { claudeOutput, streamCodexTurn, type NativeOutput } from './native-stream.ts';
+import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from './native-stream.ts';
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
+import { chatImageStore, generatedFiles, maxUploadBytes } from './chat-images.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
 const data = resolve(process.env.VILLAGE_DATA_DIR ?? join(root, '.local'));
 const chatRoot = process.env.VILLAGE_DATA_DIR ? join(data, 'chats')
   : join(homedir(), process.platform === 'darwin' ? 'Library/Application Support' : '.local/share', 'Agent Dashboard', 'Chats');
 const port = Number(process.env.VILLAGE_PORT ?? 4317);
+const chatImages = chatImageStore(join(data, 'images'));
 const codeFolder = resolve(expandHome(defaultRepositoryPath));
 const workspaceRoot = await realpath(codeFolder).catch(() => codeFolder);
 await mkdir(data, { recursive: true, mode: 0o700 });
@@ -85,7 +87,7 @@ const restoreTrash = (kind: TrashItem['kind'], id: string) => db.prepare('DELETE
 const logs = db.prepare('INSERT INTO logs (run, kind, text, at) VALUES (?, ?, ?, ?)');
 const subscribers = new Set<ServerResponse>();
 let changeTimer: ReturnType<typeof setTimeout> | undefined;
-type ActiveTurn = { child: ChildProcess; interruption: 'stop' | 'redirect' | null; cancel?: (sessionId: string) => void };
+type ActiveTurn = { child?: ChildProcess; interruption: 'stop' | 'redirect' | null; cancel?: (sessionId: string) => void };
 const processes = new Map<string, ActiveTurn>();
 const preparing = new Set<string>();
 const startingProjects = new Map<string, string>();
@@ -176,8 +178,8 @@ function syncNativeCatalog(force = false) {
 const catalogTimer = setInterval(() => { if (subscribers.size) void syncNativeCatalog(); }, catalogInterval);
 catalogTimer.unref();
 
-function terminate(child: ChildProcess, signal: NodeJS.Signals) {
-  if (!child.pid) return;
+function terminate(child: ChildProcess | undefined, signal: NodeJS.Signals) {
+  if (!child?.pid) return;
   try { process.kill(-child.pid, signal); }
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal);
@@ -228,10 +230,11 @@ async function readDiff(run: Run): Promise<Diff> {
   return { status: summary.stdout, patch: patch.slice(0, limit), truncated: truncated || patch.length > limit };
 }
 
-async function runTurn(run: Run, prompt: string) {
+async function runTurn(run: Run, prompt: string, references: string[] = []) {
   preparing.add(run.id);
   run.status = 'running';
   log(run, 'user', prompt);
+  for (const id of references) log(run, 'reference', id);
   update(run);
   try {
     const executable = await findCli(run.agent);
@@ -244,7 +247,9 @@ async function runTurn(run: Run, prompt: string) {
         '. Use that directory for repository commands and make repository edits in that worktree.'
       : '';
     const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.' + titleHint + attachedRepo;
-    const { args, env } = invocation(run, request);
+    const referencePaths = await resolveImages(run.agent, references);
+    const previousImages = new Set(run.agent === 'codex' ? await generatedFiles(run.sessionId) : []);
+    const { args, env } = invocation(run, request, referencePaths);
     const secrets = run.mcps.flatMap(server => {
       const token = server.tokenEnv && env[server.tokenEnv];
       return token ? [token, JSON.stringify(token).slice(1, -1)] : [];
@@ -318,8 +323,9 @@ async function runTurn(run: Run, prompt: string) {
       log(run, 'system', redact(clean));
     });
     child.on('error', error => { failed = true; log(run, 'system', error.message); });
-    child.on('close', (code, signal) => {
+    child.on('close', async (code, signal) => {
       flush();
+      if (run.agent === 'codex' && run.sessionId) await collectCodexImages(run.sessionId, previousImages, id => log(run, 'image', id));
       processes.delete(run.id);
       const latest = getRun(run.id);
       latest.status = active.interruption ? 'stopped' : attention ? 'waiting'
@@ -332,12 +338,15 @@ async function runTurn(run: Run, prompt: string) {
       }
       if (latest.status === 'failed') log(latest, 'system', `Agent exited (${signal ?? code ?? 'error'}).`);
       const next = latest.queued;
+      const nextImages = latest.queuedImages;
       latest.queued = null;
+      delete latest.queuedImages;
       if (next && active.interruption !== 'stop' && latest.sessionId && latest.status !== 'failed') {
-        void runTurn(latest, next);
+        void runTurn(latest, next, nextImages);
       } else {
         if (next && active.interruption !== 'stop') {
           latest.queued = next;
+          if (nextImages?.length) latest.queuedImages = nextImages;
           log(latest, 'system', 'The follow-up is saved. Send it again once the agent can resume.');
         }
         update(latest);
@@ -438,6 +447,40 @@ app.get('/api/events', (req, reply) => {
 
 const idSchema = z.uuid();
 const promptSchema = z.string().trim().min(1, 'Write a task or follow-up.').max(16_000);
+const referenceSchema = z.array(idSchema).max(4, 'Attach up to four images.').default([]);
+async function resolveImages(agent: Run['agent'], ids: string[]) {
+  if (ids.length && agent !== 'codex') throw new AppError(400, 'Reference images are available in Codex chats.');
+  return Promise.all(ids.map(async id => {
+    const image = await chatImages.find(id);
+    if (!image) throw new AppError(400, 'A reference image is unavailable. Attach it again.');
+    return image.path;
+  }));
+}
+async function collectCodexImages(threadId: string, previous: Set<string>, receive: (id: string) => void) {
+  const paths = (await generatedFiles(threadId)).filter(path => !previous.has(path));
+  // Emit the images in creation order when multiple generations finish in one turn.
+  const files = await Promise.all(paths.map(async path => ({ path, at: (await stat(path).catch(() => undefined))?.mtimeMs ?? 0 })));
+  for (const { path } of files.sort((a, b) => a.at - b.at).slice(-16)) {
+    const id = await chatImages.generated(threadId, path).catch(() => undefined);
+    if (id) receive(id);
+  }
+}
+app.addContentTypeParser(['image/png', 'image/jpeg', 'image/webp'], { parseAs: 'buffer', bodyLimit: maxUploadBytes }, (_req, body, done) => done(null, body));
+app.post('/api/images', { bodyLimit: maxUploadBytes }, async (req, reply) => {
+  if (!Buffer.isBuffer(req.body) || req.body.length > maxUploadBytes) throw new AppError(400, 'Choose a PNG, JPEG, or WebP up to 10 MB.');
+  const id = await chatImages.put(req.body);
+  if (!id) throw new AppError(400, 'Choose a valid PNG, JPEG, or WebP reference image.');
+  return reply.code(201).send({ id });
+});
+app.get('/api/images/:id', async (req, reply) => {
+  const { id } = z.object({ id: idSchema }).parse(req.params);
+  const image = await chatImages.find(id);
+  if (!image) throw new AppError(404, 'Image unavailable.');
+  const file = await open(image.path, constants.O_RDONLY | constants.O_NOFOLLOW);
+  return reply.type('image/' + image.type).header('X-Content-Type-Options', 'nosniff')
+    .header('Cache-Control', 'private, max-age=86400').header('Content-Disposition', `inline; filename="codex-image.${image.type}"`)
+    .send(file.createReadStream());
+});
 app.get('/api/project-folders', req => {
   const { path } = z.object({ path: z.string().max(4096) }).parse(req.query);
   return completeProjectFolders(path);
@@ -532,7 +575,7 @@ app.delete('/api/mcps/:id', async req => {
 });
 
 const sessionInput = z.object({
-  agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]),
+  agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]), references: referenceSchema,
 });
 const repositoryInput = sessionInput.extend({
   projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
@@ -550,6 +593,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: { 
   const id = randomUUID();
   preparing.add(id);
   try {
+    await resolveImages(input.agent, input.references);
     let project: SavedProject;
     let worktree: string;
     let base: string | null = null;
@@ -573,7 +617,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: { 
       status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
     };
     saveRun(run);
-    void runTurn(run, input.task);
+    void runTurn(run, input.task, input.references);
     return run;
   } catch (error) {
     preparing.delete(id);
@@ -683,7 +727,7 @@ app.get('/api/native-sessions/:id/live', async (req, reply) => {
 
 app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
-  const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  const { prompt, references } = z.object({ prompt: promptSchema, references: referenceSchema }).parse(req.body);
   const session = getNativeSession(id);
   if (session.archivedAt) throw new AppError(409, 'Restore this chat in its original agent before continuing.');
   if (!idSchema.safeParse(session.sessionId).success) throw new AppError(409, 'This chat has no supported native session ID.');
@@ -691,6 +735,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
   preparing.add(id);
   try {
+    const referencePaths = await resolveImages(session.agent, references);
     if (!(await stat(session.cwd).catch(() => undefined))?.isDirectory()) {
       throw new AppError(409, 'The original working folder is unavailable.');
     }
@@ -698,7 +743,8 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     if (!executable) throw new AppError(503, 'Install the original agent’s CLI before continuing this chat.');
     const snapshot = await snapshotNativeWorktree(session.cwd).catch(() => undefined);
     const turn: NativeTurn = { id: randomUUID(), status: 'running' };
-    const live: NativeLiveTurn = { id: turn.id, prompt, activity: 'Resuming conversation…', replies: [] };
+    const live: NativeLiveTurn = { id: turn.id, prompt, activity: 'Resuming conversation…', replies: [],
+      ...(references.length ? { references } : {}) };
     liveTurns.set(id, live);
     nativeTurns.set(id, turn);
     changed();
@@ -713,12 +759,16 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
         }
       },
       activity(text) { live.activity = text; },
+      async image(path, result) {
+        const image = await chatImages.generated(session.sessionId, path, result);
+        if (image && !live.images?.includes(image)) (live.images ??= []).push(image);
+      },
     };
 
     let active: ActiveTurn | undefined;
     let permissionDenied = false;
     let signInRequired = false;
-    function attach(child: ChildProcess, cancel?: () => void) {
+    function attach(child?: ChildProcess, cancel?: () => void) {
       active = { child, interruption: null, cancel };
       processes.set(id, active);
     }
@@ -726,26 +776,29 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       permissionDenied ||= blocked(text);
       signInRequired ||= /not logged in|not authenticated|please (?:log|sign) in|invalid api key|authentication required/i.test(text ?? '');
     }
-    async function finish(failed: boolean) {
+    async function finish(failed: boolean, conflict?: CodexChatInUse) {
       preparing.add(id);
       processes.delete(id);
       if (snapshot) {
         try {
-          live.activity = 'Capturing worktree changes…';
-          const diff = await snapshot.finish();
-          db.prepare('INSERT INTO native_diffs (session, turn, at, value, files) VALUES (?, ?, ?, ?, ?)')
-            .run(id, turn.id, Date.now(), JSON.stringify(diff), diffFileCount(diff));
-          db.prepare(`DELETE FROM native_diffs WHERE session=? AND (files=0 OR reviewed_at IS NOT NULL)
-            AND turn NOT IN (SELECT turn FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20)`).run(id, id);
+          if (!conflict) {
+            live.activity = 'Capturing worktree changes…';
+            const diff = await snapshot.finish();
+            db.prepare('INSERT INTO native_diffs (session, turn, at, value, files) VALUES (?, ?, ?, ?, ?)')
+              .run(id, turn.id, Date.now(), JSON.stringify(diff), diffFileCount(diff));
+            db.prepare(`DELETE FROM native_diffs WHERE session=? AND (files=0 OR reviewed_at IS NOT NULL)
+              AND turn NOT IN (SELECT turn FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20)`).run(id, id);
+          }
         } catch { /* Native recorded edits can still be reviewed where available. */ }
         finally { await snapshot.discard().catch(() => {}); }
       }
       preparing.delete(id);
       turn.status = active?.interruption ? 'stopped' : failed || permissionDenied ? 'failed' : 'completed';
       if (turn.status === 'failed') {
-        turn.error = signInRequired ? 'Sign in to the original agent and try again.'
+        if (conflict) turn.notStarted = true;
+        turn.error = conflict?.message ?? (signInRequired ? 'Sign in to the original agent and try again.'
           : permissionDenied ? 'The agent needs a tool permission. Open the chat in its original agent to continue.'
-            : 'The agent could not finish this follow-up. Check the saved chat before retrying.';
+            : 'The agent could not finish this follow-up. Check the saved chat before retrying.');
       }
       setTimeout(() => { if (liveTurns.get(id) === live) liveTurns.delete(id); }, 60_000).unref();
       changed();
@@ -753,8 +806,13 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     }
     if (session.agent === 'codex') {
       const cancel = new AbortController();
-      void streamCodexTurn(session, executable, prompt, output, cancel.signal, child => attach(child, () => cancel.abort()))
-        .then(() => finish(false), error => { inspect((error as Error).message); finish(true); });
+      attach(undefined, () => cancel.abort());
+      void streamCodexTurn(session, executable, prompt, output, cancel.signal,
+        child => { if (active) active.child = child; }, referencePaths)
+        .then(() => finish(false), error => {
+          inspect(error instanceof Error ? error.message : undefined);
+          return finish(true, error instanceof CodexChatInUse ? error : undefined);
+        });
     } else {
       const { args, env } = nativeClaudeResume(session.sessionId);
       const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
@@ -815,7 +873,7 @@ app.get('/api/native-sessions/:id/messages', async (req, reply) => {
   }
   reply.header('Cache-Control', 'no-store');
   try {
-    return await readNativeConversation(session, before);
+    return await readNativeConversation(session, before, chatImages);
   } catch {
     throw new AppError(502, 'Could not read this conversation from the local agent.');
   }
@@ -897,18 +955,23 @@ app.post('/api/projects/:id/archive-finished', async req => {
 });
 
 app.post('/api/runs/:id/follow-up', async req => {
-  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
-  const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  const id = idSchema.parse((req.params as { id: string }).id);
+  const { prompt, references } = z.object({ prompt: promptSchema, references: referenceSchema }).parse(req.body);
+  const initial = visibleRun(id);
+  if (references.length) await resolveImages(initial.agent, references);
+  const run = visibleRun(id);
   if (run.archivedAt) throw new AppError(409, 'Restore this session before continuing it.');
   if (preparing.has(run.id) && run.status !== 'running') throw new AppError(409, 'Wait for the repository attachment to finish.');
   if (run.status === 'running') {
     run.queued = prompt;
+    run.queuedImages = references;
     update(run);
   } else {
     if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
     
     run.queued = null;
-    void runTurn(run, prompt);
+    delete run.queuedImages;
+    void runTurn(run, prompt, references);
   }
   return { ok: true };
 });
@@ -918,6 +981,7 @@ app.post('/api/runs/:id/stop', async req => {
   if (!active) throw new AppError(409, 'This run is no longer active.');
   active.interruption = 'stop';
   run.queued = null;
+  delete run.queuedImages;
   update(run);
   if (active.cancel && run.sessionId) active.cancel(run.sessionId);
   else terminate(active.child, 'SIGTERM');
@@ -933,6 +997,7 @@ app.post('/api/runs/:id/redirect', async req => {
   if (!active || !run.sessionId || active.interruption) throw new AppError(409, 'Wait until the agent opens a session before interrupting.');
   active.interruption = 'redirect';
   run.queued = prompt;
+  delete run.queuedImages;
   update(run);
   if (active.cancel) active.cancel(run.sessionId);
   else terminate(active.child, 'SIGINT');
@@ -954,7 +1019,11 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
     clearInterval(titleTimer);
     clearInterval(catalogTimer);
-    for (const active of processes.values()) { active.interruption = 'stop'; terminate(active.child, 'SIGTERM'); }
+    for (const [id, active] of processes) {
+      active.interruption = 'stop';
+      if (!active.child) active.cancel?.(id);
+      terminate(active.child, 'SIGTERM');
+    }
     for (const subscriber of subscribers) subscriber.end();
     void app.close();
   });

@@ -12,6 +12,7 @@ import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
 import { parsePatch } from './diff.ts';
+import { ChatImage, ReferencePicker, maxReferences, uploadReferences, type Reference } from './chat-images.tsx';
 
 type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
@@ -602,6 +603,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   const [loading, setLoading] = useState(true);
   const [revision, setRevision] = useState(0);
   const [draft, setDraft] = useState('');
+  const [references, setReferences] = useState<Reference[]>([]);
   const [sending, setSending] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [followupError, setFollowupError] = useState('');
@@ -609,6 +611,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   const [observed, setObserved] = useState<NativeTurn>();
   const [live, setLive] = useState<NativeLiveTurn>();
   const [savedTurn, setSavedTurn] = useState<string>();
+  const submittedDraft = useRef<{ id: string; prompt: string; references: Reference[] }>(undefined);
   const request = useRef<AbortController>(undefined);
   const timeline = useRef<HTMLDivElement>(null);
   const scrollToLatest = useRef(false);
@@ -682,6 +685,14 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
     if (preview && followLive.current && timeline.current) timeline.current.scrollTop = timeline.current.scrollHeight;
   }, [preview]);
   useEffect(() => { if (!running) setStopping(false); }, [running]);
+  useEffect(() => {
+    const submission = submittedDraft.current;
+    if (!submission || !turn || submission.id !== turn.id || running) return;
+    submittedDraft.current = undefined;
+    if (!turn.notStarted) return;
+    setDraft(current => current || submission.prompt);
+    setReferences(current => current.length ? current : submission.references);
+  }, [turn, running]);
 
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
@@ -689,13 +700,22 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
     setSending(true);
     setFollowupError('');
     try {
-      const turn = await api<NativeTurn>(nativePath + '/follow-up', { prompt: draft });
+      const uploaded = await uploadReferences(references);
+      setReferences(uploaded);
+      const turn = await api<NativeTurn>(nativePath + '/follow-up', { prompt: draft, references: uploaded.map(reference => reference.id) });
+      submittedDraft.current = { id: turn.id, prompt: draft, references: uploaded };
       followLive.current = true;
       setAccepted({ turn, previousId: activeTurn?.id });
       setDraft('');
+      setReferences([]);
       await refresh();
     } catch (error) { setFollowupError((error as Error).message); }
     finally { setSending(false); }
+  }
+
+  function reuseImage(id: string) {
+    setReferences(current => current.length < maxReferences && !current.some(reference => reference.id === id)
+      ? [...current, { id, name: 'Image from chat' }] : current);
   }
 
   async function stop() {
@@ -734,12 +754,22 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
       {loading && !running && <p className="muted" role="status">Loading messages…</p>}
       {error && <p className="error" role="alert">{error}</p>}
       {!loading && !error && !conversation?.messages.length && <p className="muted">No saved messages on this page.</p>}
-      {conversation?.messages.map(({ role, text }, index, messages) => <article className={`event ${role === 'user' ? 'user' : 'agent'}`}
-        key={messages.length - index}><strong className="event-label">{role === 'user' ? 'You' : label}</strong><p>{text}</p></article>)}
+      {conversation?.messages.map(({ role, text }, index, messages) => {
+        const isUser = role === 'user' || role === 'reference';
+        return <article className={`event ${isUser ? 'user' : 'agent'}`} key={messages.length - index}>
+          <strong className="event-label">{isUser ? 'You' : label}</strong>
+          {role === 'image' || role === 'reference'
+            ? <ChatImage key={text} id={text} reference={isUser} useReference={!session.archivedAt && !running && !sending ? reuseImage : undefined} />
+            : <p>{text}</p>}
+        </article>;
+      })}
       {preview && <>
         <article className="event user"><strong className="event-label">You</strong><p>{preview.prompt}</p></article>
+        {preview.references?.map(id => <article key={'reference-' + id} className="event user"><strong className="event-label">You</strong>
+          <ChatImage id={id} reference /></article>)}
         {preview.replies.map(item => <article className="event agent live-reply" key={item.id}>
           <strong className="event-label">{label}</strong><p>{item.text}</p></article>)}
+        {preview.images?.map(id => <article key={id} className="event agent"><strong className="event-label">{label}</strong><ChatImage id={id} /></article>)}
       </>}
       {!running && <details className="chat-diff-card" onToggle={event => setInlineDiff(event.currentTarget.open)}>
         <summary><GitPullRequest size={16} /> {latestReview ? `Review diff · ${fileLabel(latestReview.files)} changed` : 'View changes saved in this chat'}</summary>
@@ -755,6 +785,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
           <Square size={15} /> {stopping ? 'Stopping…' : 'Stop'}</button>
           : <button className="primary" disabled={sending || !draft.trim()}><Send size={15} /> Send</button>}
       </div>
+      {session.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={running || sending} />}
       {(sending || running || turn?.status === 'stopped') && <p className="muted" role="status">
         {stopping ? 'Stopping the follow-up…' : running ? preview?.activity || `${label} is working…` : sending ? 'Sending…' : 'Follow-up stopped.'}</p>}
       {(followupError || (!sending && turn?.error)) && <p className="error" role="alert">{followupError || turn?.error}</p>}
@@ -778,6 +809,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   const [entries, setEntries] = useState<Log[]>([]);
   const [diff, setDiff] = useState<Diff>();
   const [followup, setFollowup] = useState(run.queued ?? '');
+  const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [diffError, setDiffError] = useState('');
@@ -826,11 +858,22 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
     setBusy(true);
     setError('');
     try {
+      if (action === 'follow-up' && references.length) {
+        const uploaded = await uploadReferences(references);
+        setReferences(uploaded);
+        body = { ...body, references: uploaded.map(reference => reference.id) };
+      }
       await api(`/runs/${run.id}${action ? '/' + action : ''}`, body, method);
       if (action === 'follow-up' || action === 'redirect') setFollowup('');
+      if (action === 'follow-up') setReferences([]);
       await refresh();
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
+  }
+
+  function reuseImage(id: string) {
+    setReferences(current => current.length < maxReferences && !current.some(reference => reference.id === id)
+      ? [...current, { id, name: 'Image from chat' }] : current);
   }
 
   const standalone = run.base === null;
@@ -861,7 +904,11 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         followLatest.current = node.scrollHeight - node.scrollTop - node.clientHeight < 54;
       }}>
         {!grouped.length && <p className="muted">Waiting for the agent’s first update…</p>}
-        {grouped.map(entry => <article key={entry.id} className={`event ${entry.kind}`}>
+        {grouped.map(entry => entry.kind === 'image' || entry.kind === 'reference'
+          ? <article key={entry.id} className={`event ${entry.kind === 'reference' ? 'user' : 'agent'}`}>
+            <span className="event-label">{entry.kind === 'reference' ? 'You' : 'Codex'}</span>
+            <ChatImage id={entry.text} reference={entry.kind === 'reference'} useReference={!run.archivedAt && !busy ? reuseImage : undefined} />
+          </article> : <article key={entry.id} className={`event ${entry.kind}`}>
           <span className="event-label">{entry.kind === 'user' ? 'You' : entry.kind === 'agent' ? names[run.agent] : entry.kind === 'tool' ? 'Tool' : 'Runner'}</span>
           <p>{entry.text.replace(/^SESSION_TITLE:[^\n]*(?:\n|$)/gmi, '').replace(/\bNEEDS_INPUT\s*:\s*/i, '').trim()}</p>
         </article>)}
@@ -888,7 +935,8 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
           <button className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
           {run.status === 'running' && <button type="button" className="secondary stop-button" disabled={busy} onClick={() => void act('stop')} aria-label="Stop run"><Square size={13} /> Stop</button>}
         </div>
-        {run.status === 'running' && run.sessionId && followup.trim() && <button type="button" className="text-button composer-extra"
+        {run.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
+        {run.status === 'running' && run.sessionId && followup.trim() && !references.length && <button type="button" className="text-button composer-extra"
           disabled={busy} onClick={() => void act('redirect', { prompt: followup })}>Interrupt and steer</button>}
         {run.status !== 'running' && <div className="session-actions">
           {needsAttention(run) && <button type="button" className="text-button"
@@ -908,6 +956,7 @@ function App() {
   const [selection, setSelection] = useState<Selection>();
   const [dialog, setDialog] = useState<Dialog>();
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
+  const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
@@ -1000,6 +1049,7 @@ function App() {
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
   function newSession(mode: 'run' | 'chat') {
+    setReferences([]);
     setChosenAgent(agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
     showDialog(mode);
   }
@@ -1024,9 +1074,11 @@ function App() {
         await refresh();
         setDialog(undefined);
       } else {
+        const uploaded = chosenAgent === 'codex' ? await uploadReferences(references) : [];
+        setReferences(uploaded);
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? { repositoryPath: form.get('path') } : {}),
-          task: form.get('task'), mcpIds: form.getAll('mcps'),
+          task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
         });
         await refresh();
         setDialog(undefined);
@@ -1186,6 +1238,7 @@ function App() {
           {dialog === 'run' && <RunRepositoryField projects={data.projects} />}
           <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
             placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus /></label>
+          {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
             <p className="form-note"><Terminal size={16} /> {data.providers[chosenAgent].installed ? <>Sign in with <code>{listings[chosenAgent].command}</code> and refresh agent status.</> : <>{listings[chosenAgent].setup}, then refresh agent status.</>}</p>}
