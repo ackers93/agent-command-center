@@ -97,12 +97,12 @@ For native Codex chats already open on the local Codex App Server, the
 dashboard sends follow-ups through that same server. It uses the chat's
 existing settings and streams replies and generated images as before.
 
-If Codex Desktop launched with its own private connection, finish any work
-and quit it once before switching. From this project, run
-`npm run codex:shared` to open Codex Desktop on the local shared server,
-then open the same chat in Codex. Use that launch command whenever you reopen
-Codex Desktop and want to share its open chats with the dashboard. The
-shared launch uses Codex Desktop's experimental App Server override.
+Double-click **Codex Shared.app** in Finder to start the local shared server
+and open Codex Desktop. If Codex Desktop is already open from a normal
+launch, finish any work and quit it before switching. Then open the same
+chat in Codex and the dashboard. Use **Codex Shared.app** whenever you
+want to launch Codex in shared mode. It can also be added to the Dock.
+The shared launch uses Codex Desktop's experimental App Server override.
 
 Open the change card beneath the conversation or select **Diff** on a native
 chat. A follow-up with captured changes appears in **Inbox**. Select its item
