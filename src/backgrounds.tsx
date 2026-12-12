@@ -8,6 +8,12 @@ const scenes = [
   { name: 'Train station', wide: 'station.jpg', portrait: 'station-portrait.jpg' },
   { name: 'Country store', wide: 'country-store-portrait.jpg', portrait: 'country-store-portrait.jpg', position: 'center 24%' },
   { name: 'City Konbini', wide: 'city-konbini-portrait.jpg', portrait: 'city-konbini-portrait.jpg', position: 'center 30%' },
+  { name: 'Snowy Sentō', wide: 'snowy-sento-portrait.jpg', portrait: 'snowy-sento-portrait.jpg', position: 'center 11%' },
+  { name: 'Rice Terraces', wide: 'rice-terraces-portrait.jpg', portrait: 'rice-terraces-portrait.jpg', position: 'center 10%' },
+  { name: 'Riverside Vending', wide: 'riverside-vending-portrait.jpg', portrait: 'riverside-vending-portrait.jpg', position: 'center 27%' },
+  { name: 'Seaside Bus Stop', wide: 'seaside-bus-stop-portrait.jpg', portrait: 'seaside-bus-stop-portrait.jpg', position: 'center 17%' },
+  { name: 'Shopping Arcade', wide: 'shopping-arcade-portrait.jpg', portrait: 'shopping-arcade-portrait.jpg', position: 'center 25%' },
+  { name: 'Night Laundromat', wide: 'night-laundromat-portrait.jpg', portrait: 'night-laundromat-portrait.jpg', position: 'center 26%' },
 ];
 
 const hour = 60 * 60 * 1000;
