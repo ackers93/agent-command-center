@@ -7,6 +7,7 @@ const scenes = [
   { name: 'Shrine', wide: 'ridge-night.jpg', portrait: 'ridge-night-portrait-v2.jpg' },
   { name: 'Train station', wide: 'station.jpg', portrait: 'station-portrait.jpg' },
   { name: 'Country store', wide: 'country-store-portrait.jpg', portrait: 'country-store-portrait.jpg', position: 'center 24%' },
+  { name: 'City Konbini', wide: 'city-konbini-portrait.jpg', portrait: 'city-konbini-portrait.jpg', position: 'center 30%' },
 ];
 
 const hour = 60 * 60 * 1000;
