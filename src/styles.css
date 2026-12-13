@@ -581,3 +581,13 @@ legend { margin-bottom: 5px; }
 .smoke-panel dt { font-weight: 700; }
 .smoke-panel dd { margin: 0 0 8px; }
 .smoke-panel img { display: block; width: 100%; height: auto; border-radius: 8px; }
+
+.github-review { overflow-wrap: anywhere; }
+.github-link-form { display: grid; gap: 8px; }
+.github-link-form label { display: grid; gap: 5px; }
+.github-review h3 { margin: 16px 0 6px; }
+.github-review p { margin: 6px 0; }
+.github-review-list { list-style: none; padding: 0; margin: 8px 0; display: grid; gap: 10px; }
+.github-review-list > li { display: grid; justify-items: start; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
+.github-comment { width: 100%; padding-top: 6px; border-top: 1px solid var(--line); }
+.github-comment p { white-space: pre-wrap; }

@@ -1,4 +1,4 @@
-import { StrictMode, useEffect, useId, useRef, useState } from 'react';
+import { StrictMode, useCallback, useEffect, useId, useRef, useState } from 'react';
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
@@ -7,18 +7,19 @@ import {
   Send, Square, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, GitHubReview, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
 import { parsePatch } from './diff.ts';
 import { ChatImage, ReferencePicker, maxReferences, uploadReferences, type Reference } from './chat-images.tsx';
 import { backgroundSmokePlan, dashboardSmokePlan, type SmokeResult } from './smoke-plan.ts';
+import { GitHubReviewPanel } from './github-review.tsx';
 import { Backgrounds } from './backgrounds.tsx';
 
 type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
-type ActivityTab = 'activity' | 'diff';
+type ActivityTab = 'activity' | 'diff' | 'github';
 type Selection = { agent: Agent; runId?: string; tab: ActivityTab; reviewTurnId?: string };
 type InboxEntry = { kind: 'run'; run: Run } | { kind: 'native'; session: NativeSession; review: NativeReview };
 const nav = [
@@ -925,6 +926,27 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   const [renaming, setRenaming] = useState(false);
   const cursor = useRef(0);
   const timeline = useRef<HTMLDivElement>(null);
+  const composer = useRef<HTMLTextAreaElement>(null);
+  const reviewEndpoint = `/runs/${run.id}/github-review`;
+  const loadReview = useCallback((signal: AbortSignal) => api<GitHubReview>(reviewEndpoint, undefined, 'GET', signal), [reviewEndpoint]);
+
+  async function linkReview(url: string | null) {
+    const result = await api<{ url: string | null }>(reviewEndpoint, { url }, 'PATCH');
+    await refresh();
+    return result;
+  }
+
+  function draftReview(prompt: string) {
+    const next = followup.trim() ? `${followup}\n\n${prompt}` : prompt;
+    if (next.length > 16000) {
+      setError('The follow-up draft is full. Shorten it before adding this review item.');
+    } else {
+      setError('');
+      setFollowup(next);
+    }
+    composer.current?.focus();
+  }
+
   const followLatest = useRef(true);
   useEffect(() => {
     let disposed = false;
@@ -1003,6 +1025,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
       {!standalone && <div className="tabs" aria-label="Run view">
         <button type="button" aria-pressed={tab === 'activity'} onClick={() => setTab?.('activity')}><Activity size={15} /> {conversational ? 'Chat' : 'Activity'}</button>
         <button type="button" aria-pressed={tab === 'diff'} onClick={() => setTab?.('diff')}><GitPullRequest size={15} /> Diff</button>
+        <button type="button" aria-pressed={tab === 'github'} onClick={() => setTab?.('github')}>GitHub</button>
       </div>}
     </div>
     {run.chatCwd && <p className="attached-repo muted" title={run.worktree}><FolderGit2 size={14} /> {repositoryName ?? 'Attached repository'}</p>}
@@ -1021,7 +1044,8 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
           <span className="event-label">{entry.kind === 'user' ? 'You' : entry.kind === 'agent' ? names[run.agent] : entry.kind === 'tool' ? 'Tool' : 'Runner'}</span>
           <p>{entry.text.replace(/^SESSION_TITLE:[^\n]*(?:\n|$)/gmi, '').replace(/\bNEEDS_INPUT\s*:\s*/i, '').trim()}</p>
         </article>)}
-      </div> : <div className="diff-panel">
+      </div> : tab === 'github' ? <GitHubReviewPanel linkedUrl={run.githubPullRequest} archived={!!run.archivedAt}
+        load={loadReview} link={linkReview} draft={draftReview} /> : <div className="diff-panel">
         <div className="diff-header"><div><strong>Working tree changes</strong><small title={run.worktree}>{run.worktree}</small></div>
           <button className="secondary" onClick={() => void loadDiff()}><RefreshCw size={15} /> Refresh</button></div>
         {diffError && <p role="alert" className="error">{diffError}</p>}
@@ -1045,7 +1069,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         {run.queued && <p className="queued"><Clock size={14} /> Follow-up queued · {run.queued}</p>}
         <label className="sr-only" htmlFor="followup">Send a follow-up</label>
         <div className="composer-controls">
-          <textarea id="followup" value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
+          <textarea id="followup" ref={composer} value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
             placeholder={conversational ? `Message ${names[run.agent]}…` : run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
             onKeyDown={event => { if (conversational || event.metaKey || event.ctrlKey) submitMessageOnEnter(event); }} />
           <button type="submit" className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>

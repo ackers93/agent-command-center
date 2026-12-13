@@ -20,6 +20,7 @@ import { readNativeConversation } from './native-conversation.ts';
 import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from './native-stream.ts';
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
+import { githubPullRequest, GitHubReviewError, loadGitHubReview } from './github-review.ts';
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
 import { chatImageStore, generatedFiles, maxUploadBytes } from './chat-images.ts';
@@ -736,6 +737,31 @@ app.get('/api/runs/:id/workspace', async (req, reply) => {
   reply.header('Cache-Control', 'no-store');
   return run.base === null ? { cwd: run.worktree } : readSessionWorkspace(run.chatCwd ?? run.worktree, run.worktree);
 });
+app.patch('/api/runs/:id/github-review', req => {
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
+  if (run.base === null) throw new AppError(409, 'Attach a repository before linking a pull request.');
+  const { url } = z.object({ url: z.string().trim().max(512).nullable() }).strict().parse(req.body);
+  const pull = url === null ? null : githubPullRequest(url);
+  if (url !== null && !pull) throw new AppError(400, 'Enter a GitHub pull request URL.');
+  if (pull) run.githubPullRequest = pull.url;
+  else delete run.githubPullRequest;
+  saveRun(run);
+  changed();
+  return { url: pull?.url ?? null };
+});
+
+app.get('/api/runs/:id/github-review', async (req, reply) => {
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
+  const pull = run.githubPullRequest && githubPullRequest(run.githubPullRequest);
+  if (!pull || run.base === null) throw new AppError(404, 'Link a GitHub pull request to this run first.');
+  reply.header('Cache-Control', 'no-store');
+  try { return await loadGitHubReview(pull); }
+  catch (error) {
+    if (error instanceof GitHubReviewError) throw new AppError(502, error.message);
+    throw error;
+  }
+});
+
 app.get('/api/runs/:id/diff', async req => {
   const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   if (run.base === null) throw new AppError(409, 'This chat has no Git repository.');

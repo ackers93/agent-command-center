@@ -123,6 +123,20 @@ project's open list. Individual sessions can also be archived from their
 activity panel. Expand **Archived** to review or restore a session, including
 its worktree and diff.
 
+## Review a GitHub pull request
+
+In a repository run, open **GitHub** beside **Activity** and **Diff** and link
+the pull request URL. The link is saved with that run, including for runs in
+detached worktrees. **Refresh** loads the PR state, check results, and
+unresolved inline review threads using your local GitHub CLI sign-in.
+
+Select **Draft follow-up** beside a failing check or a review comment to put
+its details in the same run's composer. Edit the draft and select **Send** to
+continue the session. An active run queues the follow-up.
+
+Install a recent `gh` version and sign in with `gh auth login` if setup is
+needed. The account needs access to the linked repository.
+
 ## MCP
 
 Add a Streamable HTTP endpoint under **MCP connections** and select it when

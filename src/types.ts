@@ -14,6 +14,7 @@ export type Run = {
   chatCwd?: string;
   workspaceMode?: 'local' | 'worktree';
   allowGitWrites?: boolean;
+  githubPullRequest?: string;
   model?: string;
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
   sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[]; queuedModel?: string;
@@ -55,3 +56,16 @@ export type SessionWorkspace = {
 };
 
 export const canBulkArchive = (run: Run) => !run.archivedAt && run.status !== 'running' && run.status !== 'waiting';
+
+export type GitHubCheck = {
+  name: string; workflow?: string; url?: string; state: string;
+  category: 'failed' | 'passed' | 'cancelled' | 'pending';
+};
+export type GitHubReview = {
+  url: string; number: string; title: string; state: 'OPEN' | 'CLOSED' | 'MERGED'; isDraft: boolean;
+  reviewDecision: string; headRefName: string; baseRefName: string; checks: GitHubCheck[];
+  threads: {
+    id: string; path: string; line: number | null; outdated: boolean; commentCount: number;
+    comments: { id: string; body: string; author: string; url: string }[];
+  }[];
+};
