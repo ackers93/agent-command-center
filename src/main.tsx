@@ -403,6 +403,25 @@ function RunRepositoryField({ projects }: { projects: Project[] }) {
   </div>;
 }
 
+function RunWorkspaceField({ agent }: { agent: Agent }) {
+  const [mode, setMode] = useState('worktree');
+  return <fieldset className="run-workspace">
+    <label>Run in
+      <select name="workspaceMode" value={mode} onChange={event => setMode(event.target.value)} aria-describedby="run-workspace-note">
+        <option value="worktree">Separate worktree</option>
+        <option value="local">Local checkout</option>
+      </select>
+    </label>
+    <p id="run-workspace-note" className="form-note">{mode === 'local'
+      ? 'Uses the selected repository’s current branch, including any files already in that checkout. Agent edits go directly into that folder.'
+      : 'Starts from the current commit in a separate Git worktree with a detached HEAD.'}</p>
+    {mode === 'local' && agent === 'codex' && <div className="mcp-options">
+      <label><input type="checkbox" name="allowGitWrites" aria-describedby="git-writes-note" /> Allow Codex to write Git metadata</label>
+      <p id="git-writes-note" className="form-note">Allows operations such as committing and cherry-picking in this repository.</p>
+    </div>}
+  </fieldset>;
+}
+
 function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { ref.current?.showModal(); }, []);
@@ -631,7 +650,7 @@ function ModelButtons({ presets, model, disabled }: {
   </fieldset>;
 }
 
-function WorkspaceDetails({ endpoint, cwd, worktree }: { endpoint: string; cwd: string; worktree?: string }) {
+function WorkspaceDetails({ endpoint, cwd, worktree, local }: { endpoint: string; cwd: string; worktree?: string; local?: boolean }) {
   const [workspace, setWorkspace] = useState<SessionWorkspace | null>();
   useEffect(() => {
     const controller = new AbortController();
@@ -659,7 +678,7 @@ function WorkspaceDetails({ endpoint, cwd, worktree }: { endpoint: string; cwd: 
   else if (workspace !== undefined) branch = workspace && !worktree ? 'No Git branch' : 'Unavailable';
 
   return <dl className="workspace-details" aria-label="Session workspace">
-    {checkout && <><dt>Worktree</dt><dd>{checkout}</dd></>}
+    {checkout && <><dt>{local ? 'Local checkout' : 'Worktree'}</dt><dd>{checkout}</dd></>}
     {folder !== checkout && <><dt>Working folder</dt><dd>{folder}</dd></>}
     <dt>Branch</dt><dd>{branch}</dd>
   </dl>;
@@ -995,13 +1014,14 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
           <button className="secondary" onClick={() => void loadDiff()}><RefreshCw size={15} /> Refresh</button></div>
         {diffError && <p role="alert" className="error">{diffError}</p>}
         {!diff && !diffError && <p className="muted">Loading diff…</p>}
-        {diff && !diff.patch && <p className="muted">No file changes in this run.</p>}
+        {run.workspaceMode === 'local' && <p className="muted">Compared with the starting commit. Includes changes made outside this run.</p>}
+        {diff && !diff.patch && <p className="muted">No file changes since the starting commit.</p>}
         {diff?.patch && <DiffPatch patch={diff.patch} />}
-        {diff?.truncated && <p className="muted">This preview is trimmed. The full changes are in the run’s worktree.</p>}
+        {diff?.truncated && <p className="muted">This preview is trimmed. Open the checkout to see the full diff.</p>}
       </div>}
       {error && <p role="alert" className="error">{error}</p>}
       <WorkspaceDetails key={run.worktree} endpoint={`/runs/${run.id}/workspace`}
-        cwd={run.chatCwd ?? run.worktree} worktree={run.base === null ? undefined : run.worktree} />
+        cwd={run.chatCwd ?? run.worktree} worktree={run.base === null ? undefined : run.worktree} local={run.workspaceMode === 'local'} />
       {run.archivedAt ? <div className="session-actions">
         <span className="muted">Archived session</span>
         <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
@@ -1164,7 +1184,9 @@ function App() {
         const uploaded = chosenAgent === 'codex' ? await uploadReferences(references) : [];
         setReferences(uploaded);
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
-          agent: chosenAgent, ...(dialog === 'run' ? { repositoryPath: form.get('path') } : {}),
+          agent: chosenAgent, ...(dialog === 'run' ? {
+            repositoryPath: form.get('path'), workspaceMode: form.get('workspaceMode'), allowGitWrites: form.has('allowGitWrites'),
+          } : {}),
           model: form.get('model') ?? undefined, task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
         });
         await refresh();
@@ -1310,7 +1332,6 @@ function App() {
         {dialog === 'project' ? <>
           <RepositoryPathField />
           <label>Display name <span className="muted">(optional)</span><input name="name" placeholder="My project" maxLength={80} /></label>
-          <p className="form-note"><FolderGit2 size={16} /> Runs start from the current commit in a separate worktree.</p>
         </> : dialog === 'attach' ? <>
           <RunRepositoryField projects={data.projects} />
           <p className="form-note"><FolderGit2 size={16} /> The chat keeps its history and uses a separate worktree for repository changes.</p>
@@ -1326,7 +1347,7 @@ function App() {
           <ModelField key={chosenAgent} agent={chosenAgent} disabled={busy} />
           {dialog === 'run' && <>
             <RunRepositoryField projects={data.projects} />
-            <p className="form-note">A new run starts in a separate Git worktree with a detached HEAD.</p>
+            <RunWorkspaceField agent={chosenAgent} />
           </>}
           <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
             placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus /></label>

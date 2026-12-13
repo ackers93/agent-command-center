@@ -90,7 +90,15 @@ export function invocation(run: Run, prompt: string, referencePaths: string[] = 
   }
 
   if (run.agent === 'codex') {
-    const args = ['exec', '--json', '--ignore-user-config', '-c', 'approval_policy="never"', '-c', 'sandbox_mode="workspace-write"'];
+    const args = ['exec', '--json', '--ignore-user-config', '-c', 'approval_policy="never"'];
+    if (run.workspaceMode === 'local' && run.allowGitWrites) {
+      args.push('--strict-config',
+        '-c', 'default_permissions="dashboard-local-git"',
+        '-c', 'permissions.dashboard-local-git.extends=":workspace"',
+        '-c', 'permissions.dashboard-local-git.filesystem={":workspace_roots"={".git"="write"}}');
+    } else {
+      args.push('-c', 'sandbox_mode="workspace-write"');
+    }
     for (const server of run.mcps) {
       args.push('-c', `mcp_servers.${server.name}.url=${JSON.stringify(server.url)}`);
       if (server.tokenEnv) args.push('-c', `mcp_servers.${server.name}.bearer_token_env_var=${JSON.stringify(server.tokenEnv)}`);

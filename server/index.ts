@@ -605,9 +605,13 @@ const sessionInput = z.object({
 });
 const repositoryInput = sessionInput.extend({
   projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
-}).refine(value => Boolean(value.projectId) !== Boolean(value.repositoryPath), 'Choose a Git repository for this run.');
+  workspaceMode: z.enum(['local', 'worktree']).default('worktree'),
+  allowGitWrites: z.boolean().default(false),
+}).refine(value => Boolean(value.projectId) !== Boolean(value.repositoryPath), 'Choose a Git repository for this run.')
+  .refine(value => !value.allowGitWrites || (value.workspaceMode === 'local' && value.agent === 'codex'),
+    'Git write permission is available for Codex in a local checkout.');
 
-async function startSession(input: z.infer<typeof sessionInput>, repository?: { projectId?: string; repositoryPath?: string }) {
+async function startSession(input: z.infer<typeof sessionInput>, repository?: z.infer<typeof repositoryInput>) {
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
   checkModel(input.agent, input.model);
   const savedProject = repository?.projectId ? listProjects().find(candidate => candidate.id === repository.projectId) : undefined;
@@ -628,11 +632,21 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: { 
       const gitRepo = await resolveRepository(savedProject?.path ?? repository.repositoryPath!);
       if (isTrashed('project', gitRepo.path)) throw new AppError(409, 'Restore this project from Trash before starting a run.');
       startingProjects.set(id, gitRepo.path);
-      const directory = join(data, 'runs', id);
-      await mkdir(directory, { recursive: true, mode: 0o700 });
-      worktree = join(directory, 'worktree');
       base = gitRepo.base;
-      await git(gitRepo.path, ['worktree', 'add', '--detach', worktree, base]);
+      if (repository.workspaceMode === 'local') {
+        worktree = gitRepo.path;
+        if (repository.allowGitWrites) {
+          const metadata = await stat(join(worktree, '.git')).catch(() => undefined);
+          if (!metadata?.isDirectory() || await realpath(join(worktree, '.git')) !== join(worktree, '.git')) {
+            throw new AppError(400, 'For Git write access, select the original repository checkout with its own .git directory.');
+          }
+        }
+      } else {
+        const directory = join(data, 'runs', id);
+        await mkdir(directory, { recursive: true, mode: 0o700 });
+        worktree = join(directory, 'worktree');
+        await git(gitRepo.path, ['worktree', 'add', '--detach', worktree, base]);
+      }
       project = savedProject ?? registerProject(gitRepo.path);
     } else {
       worktree = join(chatRoot, id);
@@ -642,6 +656,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: { 
     const run: Run = {
       id, projectId: project.id, agent: input.agent, model: input.model || undefined, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
       status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
+      workspaceMode: repository?.workspaceMode, allowGitWrites: repository?.allowGitWrites || undefined,
     };
     saveRun(run);
     void runTurn(run, input.task, input.references);

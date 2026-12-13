@@ -43,15 +43,16 @@ confirms the credentials work.
 ## First run
 
 1. Click **New run** and pick a Git repository from `~/Desktop/code/`. Use **Other folder…** for a repository somewhere else.
-2. Select the agent, describe the task, and choose any MCP connections. The repository appears in **Projects** after starting its first run.
+2. Select the agent and choose where to run. Describe the task and choose any MCP connections. The repository appears in **Projects** after starting its first run.
 3. Open the run to follow activity, send a follow-up, or review the diff.
 
-Runs start at the repository’s current commit in a separate detached worktree.
-Uncommitted source changes and ignored files stay in the original checkout.
+**Separate worktree** starts from the repository’s current commit with a detached HEAD.
+**Local checkout** uses the selected repository’s current branch and its existing files, including uncommitted changes and ignored files. Agent edits apply directly to the shared checkout.
+For Codex, select **Allow Codex to write Git metadata** when the task needs to commit or cherry-pick in the original checkout. This option uses a repository-scoped Codex permission profile.
 **Queue follow-up** runs your instruction on the same provider session after the
 active turn. **Interrupt and steer** interrupts the active turn and resumes that
 session with your new prompt. **Mark reviewed** clears an inbox item. Apply any
-changes you want to keep from the displayed worktree.
+changes you want to keep from a separate worktree.
 
 The inbox includes completed runs, failures, stopped runs, and questions.
 CLI turns run without an interactive approval dialog. Reported permission blocks

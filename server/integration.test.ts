@@ -198,6 +198,13 @@ if (name === 'codex' && args[0] === 'app-server') {
 const prompt = args.at(-1).split('\\n\\nIf you')[0];
 const config = args.join(' ');
 if (!config.includes('https://example.com/mcp')) throw new Error('MCP config was not passed');
+if (prompt.startsWith('Local Git ')) {
+  if (!fs.statSync('.git').isDirectory() || !fs.existsSync('local-only.txt')) throw new Error('Wrong local checkout');
+  if (!args.includes('default_permissions="dashboard-local-git"') ||
+      !args.includes('permissions.dashboard-local-git.filesystem={":workspace_roots"={".git"="write"}}')) {
+    throw new Error('Expected the repository Git write permission');
+  }
+}
 if (name === 'codex' && require('node:path').basename(require('node:path').dirname(process.cwd())) === 'chats' && !args.includes('--skip-git-repo-check')) {
   throw new Error('Standalone Codex chat was not allowed to run outside Git');
 }
@@ -655,6 +662,27 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     const nativeResult = nativeImages.find(message => message.role === 'image');
     assert.ok(nativeResult);
     assert.equal((await fetch(origin + '/api/images/' + nativeResult.text)).status, 200);
+
+    const localInput = { projectId: registered.id, agent: 'codex', task: 'Local Git task', mcpIds: [mcp.id], allowGitWrites: true };
+    const invalidPermissions = await fetch(origin + '/api/runs', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(localInput),
+    });
+    assert.equal(invalidPermissions.status, 400);
+
+    const worktreesBefore = await execute('git', ['-C', project, 'worktree', 'list', '--porcelain']);
+    await writeFile(join(project, 'local-only.txt'), 'Work already in this checkout.');
+    const localRun = await request<Run>('/runs', { ...localInput, workspaceMode: 'local' });
+    assert.equal(localRun.workspaceMode, 'local');
+    const checkout = await realpath(project);
+    const { stdout: branch } = await execute('git', ['-C', project, 'branch', '--show-current']);
+    assert.deepEqual(await request(`/runs/${localRun.id}/workspace`), {
+      cwd: checkout, git: { worktree: checkout, branch: branch.trim() },
+    });
+    await waitStatus(localRun.id, 'review');
+    await request(`/runs/${localRun.id}/follow-up`, { prompt: 'Local Git follow-up' });
+    await waitStatus(localRun.id, 'review');
+    assert.equal(await readFile(join(project, 'codex.txt'), 'utf8'), 'Finished codex\n');
+    assert.equal((await execute('git', ['-C', project, 'worktree', 'list', '--porcelain'])).stdout, worktreesBefore.stdout);
   } finally {
     if (server && server.exitCode === null) {
       server.kill('SIGTERM');

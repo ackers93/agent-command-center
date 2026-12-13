@@ -12,6 +12,8 @@ export type Run = {
   id: string; projectId: string; agent: Agent; title: string; task: string;
   status: Status; updated: number; created: number; base: string | null; worktree: string;
   chatCwd?: string;
+  workspaceMode?: 'local' | 'worktree';
+  allowGitWrites?: boolean;
   model?: string;
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
   sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[]; queuedModel?: string;
