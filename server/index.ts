@@ -20,6 +20,8 @@ import { readNativeConversation } from './native-conversation.ts';
 import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from './native-stream.ts';
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
+import { smokeTest } from './smoke.ts';
+import { smokePlan } from './smoke-plan.ts';
 import { chatImageStore, generatedFiles, maxUploadBytes } from './chat-images.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -413,6 +415,20 @@ function dashboardCatalog(runs = listRuns(), trash = listTrash()) {
   const visible = (session: { id: string; projectId: string }) => projectIds.has(session.projectId) && !trashedChats.has(session.id);
   return { projects, runs: runs.filter(visible), nativeSessions: catalog.nativeSessions.filter(visible) };
 }
+
+let smokeRunning = false;
+app.get('/api/smoke', (_req, reply) => {
+  reply.header('Cache-Control', 'no-store');
+  return { checkout: root, url: `http://127.0.0.1:${port}/` };
+});
+app.post('/api/smoke', async (req, reply) => {
+  const plan = smokePlan.parse(req.body);
+  if (smokeRunning) throw new AppError(409, 'A smoke test is already running.');
+  smokeRunning = true;
+  reply.header('Cache-Control', 'no-store');
+  try { return await smokeTest(plan); }
+  finally { smokeRunning = false; }
+});
 
 app.get('/api/state', () => {
   const runs = listRuns();

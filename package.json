@@ -12,7 +12,8 @@
     "start": "node --experimental-strip-types server/index.ts",
     "test": "node --test server/*.test.ts",
     "codex:shared": "codex app-server daemon start && open -b com.openai.codex --env \"CODEX_APP_SERVER_WS_URL=ws+unix://${CODEX_HOME:-$HOME/.codex}/app-server-control/app-server-control.sock:/\"",
-    "gemini:login": "if command -v gemini >/dev/null; then exec gemini; else exec ./.local/providers/node_modules/.bin/gemini; fi"
+    "gemini:login": "if command -v gemini >/dev/null; then exec gemini; else exec ./.local/providers/node_modules/.bin/gemini; fi",
+    "smoke": "node scripts/smoke.ts"
   },
   "dependencies": {
     "@anthropic-ai/claude-agent-sdk": "^0.3.341",

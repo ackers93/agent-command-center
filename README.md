@@ -134,6 +134,51 @@ that requires an interactive OAuth setup may need provider-specific authorizatio
 Connection selections are captured with each run for its follow-ups. Removing
 a connection removes it from the list for new runs.
 
+## Smoke-test local projects
+
+Open **Smoke test**, enter the running project's local URL, and define the
+browser steps. The dashboard and Background slider examples are editable.
+The run reports each completed step and shows a screenshot of the final page.
+The **Dashboard runner checkout** field identifies the checkout hosting the
+panel. For other projects, use the URL and port of the intended checkout.
+
+Browser plans work in the panel and from the command line. In the panel, paste
+the steps array into **Test steps** and enter the URL separately. For the
+command line, save the full plan as JSON and pass its path:
+
+```json
+{
+  "url": "http://localhost:3000/",
+  "steps": [
+    { "action": "enabled", "selector": "#search" },
+    { "action": "fill", "selector": "#search", "text": "example" },
+    { "action": "press", "selector": "#search", "key": "Enter" },
+    { "action": "text", "selector": "#results", "contains": "example" }
+  ]
+}
+```
+
+```sh
+npm run smoke -- /path/to/project/smoke.json
+npm run smoke -- --command /path/to/project npm test
+npm run smoke -- --command /path/to/project curl --fail http://localhost:3000/health
+```
+
+Each browser step uses a CSS selector. Use `visible`, `hidden`, `enabled`,
+and `click` with a selector alone. Use `fill` with `text`, `press` with
+`key`, `text` with `contains`, `value` with `equals`, and `attribute`
+with `name` and `equals`. The browser uses a temporary profile and starts
+with fresh cookies and storage. Steps interact with the running app, so use
+test data for workflows that write to it.
+
+With no arguments, `npm run smoke` runs the dashboard example against the
+runner on port 4317, or `VILLAGE_PORT` if set. Browser screenshots from the CLI
+are saved under `.local/smoke/`. Browser checks use Google Chrome from
+Applications by default. Set `VILLAGE_CHROME` to use another Chromium
+executable. Command checks run the given program from the supplied checkout,
+stream its output, and report its exit status. Both modes return a nonzero
+exit code when a check fails.
+
 ## Data and development
 
 By default, SQLite and run worktrees live under the ignored `.local/` directory.

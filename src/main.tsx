@@ -4,7 +4,7 @@ import { createRoot } from 'react-dom/client';
 import {
   Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
   Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
-  Send, Square, Terminal, Trash2, X,
+  Send, Square, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
 import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
@@ -13,9 +13,10 @@ import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
 import { parsePatch } from './diff.ts';
 import { ChatImage, ReferencePicker, maxReferences, uploadReferences, type Reference } from './chat-images.tsx';
+import { backgroundSmokePlan, dashboardSmokePlan, type SmokeResult } from './smoke-plan.ts';
 import { Backgrounds } from './backgrounds.tsx';
 
-type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash';
+type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
 type ActivityTab = 'activity' | 'diff';
 type Selection = { agent: Agent; runId?: string; tab: ActivityTab; reviewTurnId?: string };
@@ -26,6 +27,7 @@ const nav = [
   { id: 'runs', label: 'Sessions', icon: Activity },
   { id: 'connections', label: 'MCP Connections', icon: Plug },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
+  { id: 'smoke', label: 'Smoke test', icon: FlaskConical },
 ] as const;
 const statuses: Record<Status, string> = {
   running: 'Working', waiting: 'Needs input', review: 'Ready for review',
@@ -1066,6 +1068,76 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   </div>;
 }
 
+function SmokePanel() {
+  const [runner, setRunner] = useState<{ checkout: string; url: string }>();
+  const [url, setUrl] = useState(window.location.origin + '/');
+  const [steps, setSteps] = useState(() => JSON.stringify(dashboardSmokePlan.steps, null, 2));
+  const [result, setResult] = useState<SmokeResult>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+
+  useEffect(() => {
+    const controller = new AbortController();
+    api<{ checkout: string; url: string }>('/smoke', undefined, 'GET', controller.signal).then(setRunner)
+      .catch(err => { if (!controller.signal.aborted) setError(err.message); });
+    return () => controller.abort();
+  }, []);
+
+  async function run(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    setBusy(true);
+    setError('');
+    setResult(undefined);
+    try {
+      let planSteps: unknown;
+      try { planSteps = JSON.parse(steps); }
+      catch { throw new Error('Enter the test steps as a valid JSON array.'); }
+      setResult(await api('/smoke', { url, steps: planSteps }));
+    } catch (err) { setError((err as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  function loadExample(example: typeof dashboardSmokePlan) {
+    setUrl(runner?.url ?? window.location.origin + '/');
+    setSteps(JSON.stringify(example.steps, null, 2));
+    setResult(undefined);
+    setError('');
+  }
+
+  return <>
+    <div className="page-heading">
+      <div><h1>Smoke test</h1><p>Run browser checks against any local web app.</p></div>
+    </div>
+    <section className="panel smoke-panel" aria-label="Smoke test setup and results">
+      {runner && <dl><dt>Dashboard runner checkout</dt><dd><code>{runner.checkout}</code></dd></dl>}
+      <form className="modal-form" onSubmit={run}>
+        <label>Target URL<input type="url" value={url} required disabled={busy}
+          onChange={event => setUrl(event.target.value)} /></label>
+        <div className="project-actions">
+          <button type="button" className="secondary" disabled={busy} onClick={() => loadExample(dashboardSmokePlan)}>Dashboard example</button>
+          <button type="button" className="secondary" disabled={busy} onClick={() => loadExample(backgroundSmokePlan)}>Background slider example</button>
+        </div>
+        <label>Test steps<textarea value={steps} rows={12} spellCheck={false} disabled={busy}
+          onChange={event => setSteps(event.target.value)} /></label>
+        <p className="form-note">Use CSS selectors with visible, hidden, enabled, click, press, fill, text, value, or attribute steps.</p>
+        <button className="primary" disabled={busy}>
+          {busy ? <LoaderCircle className="spin" size={17} /> : <FlaskConical size={17} />}
+          {busy ? 'Checking…' : 'Run smoke test'}
+        </button>
+      </form>
+      {error && <p className="error" role="alert">{error}</p>}
+      {result && <>
+        <p role="status"><strong>{result.passed ? 'Passed' : 'Failed'}</strong> · {result.detail}</p>
+        {!!result.steps.length && <ol>{result.steps.map((step, index) => <li key={index}>
+          <strong>{step.passed ? 'Passed' : 'Failed'}</strong> · {step.action} <code>{step.selector}</code>
+        </li>)}</ol>}
+        {result.screenshot && <img src={`data:image/jpeg;base64,${result.screenshot}`}
+          alt="Screenshot of the target page at the end of the smoke test" />}
+      </>}
+    </section>
+  </>;
+}
+
 function App() {
   const [data, setData] = useState<State>();
   const [page, setPage] = useState<Page>('overview');
@@ -1316,7 +1388,7 @@ function App() {
                     <strong>Select a chat</strong><p>Expand a project to review its sessions.</p></div>}
               </section>
             </div>
-          </> : data && page === 'trash' ? <>
+          </> : page === 'smoke' ? <SmokePanel /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
               <button className="secondary" onClick={() => go('projects')}><FolderGit2 size={16} /> Back to Projects</button></div>
             <TrashView items={data.trash ?? []} refresh={refresh} />
