@@ -39,6 +39,15 @@ const listings: Record<Agent, { setup: string; command: string }> = {
   gemini: { setup: 'Install Gemini CLI', command: 'npm run gemini:login' },
 };
 
+function submitMessageOnEnter(event: KeyboardEvent<HTMLTextAreaElement>) {
+  if (event.key !== 'Enter' || event.shiftKey || event.altKey || event.nativeEvent.isComposing) return;
+  event.preventDefault();
+  const { form, value } = event.currentTarget;
+  if (event.repeat || !value.trim() || !form) return;
+  const send = form.querySelector<HTMLButtonElement>('button[type="submit"]');
+  if (send && !send.disabled) form.requestSubmit(send);
+}
+
 async function api<T>(path: string, body?: unknown, method?: string, signal?: AbortSignal): Promise<T> {
   const response = await fetch('/api' + path, {
     method: method ?? (body === undefined ? 'GET' : 'POST'),
@@ -638,6 +647,7 @@ function ModelButtons({ presets, model, disabled }: {
   return <fieldset disabled={disabled}>
     <legend>Model</legend>
     <div className="model-choices">
+      <button type="button" aria-pressed={selected === undefined || selected === ''} onClick={() => setSelected('')}>Default</button>
       {presets.map(({ id, label }) => <button key={id} type="button" aria-pressed={selected === id}
         onClick={() => setSelected(id)}>{label}</button>)}
       <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
@@ -646,7 +656,7 @@ function ModelButtons({ presets, model, disabled }: {
       ? <input name="model" aria-label="Custom model ID" placeholder="Enter model ID" maxLength={256} required pattern={String.raw`\s*\S+\s*`}
         value={customModel} onChange={event => setCustomModel(event.currentTarget.value)}
         autoCapitalize="none" spellCheck={false} />
-      : selected && <input type="hidden" name="model" value={selected} />}
+      : selected !== undefined && <input type="hidden" name="model" value={selected} />}
   </fieldset>;
 }
 
@@ -877,10 +887,10 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
       <ModelField agent={session.agent} disabled={running || sending} />
       <div className="composer-controls">
         <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={2}
-          maxLength={16_000} value={draft} onChange={event => setDraft(event.target.value)} />
+          maxLength={16_000} value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={submitMessageOnEnter} />
         {running ? <button type="button" className="secondary stop-button" disabled={stopping} onClick={() => void stop()}>
           <Square size={15} /> {stopping ? 'Stopping…' : 'Stop'}</button>
-          : <button className="primary" disabled={sending || !draft.trim()}><Send size={15} /> Send</button>}
+          : <button type="submit" className="primary" disabled={sending || !draft.trim()}><Send size={15} /> Send</button>}
       </div>
       {session.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={running || sending} />}
       {(sending || running || turn?.status === 'stopped') && <p className="muted" role="status">
@@ -1035,8 +1045,8 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         <div className="composer-controls">
           <textarea id="followup" value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
             placeholder={conversational ? `Message ${names[run.agent]}…` : run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
-            onKeyDown={event => { if (event.key === 'Enter' && (event.metaKey || event.ctrlKey)) event.currentTarget.form?.requestSubmit(); }} />
-          <button className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
+            onKeyDown={event => { if (conversational || event.metaKey || event.ctrlKey) submitMessageOnEnter(event); }} />
+          <button type="submit" className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
           {run.status === 'running' && <button type="button" className="secondary stop-button" disabled={busy} onClick={() => void act('stop')} aria-label="Stop run"><Square size={13} /> Stop</button>}
         </div>
         {run.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
@@ -1350,7 +1360,8 @@ function App() {
             <RunWorkspaceField agent={chosenAgent} />
           </>}
           <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
-            placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus /></label>
+            placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus
+            onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
