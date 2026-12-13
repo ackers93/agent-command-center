@@ -357,6 +357,17 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     ] });
     assert.deepEqual((await conversation(outsideCodex.id, codexPage.older)).messages.map(message => message.text), ['Older question', 'Older answer']);
     const nativePath = (id: string) => '/native-sessions/' + encodeURIComponent(id);
+    const nativeWorkspace = nativePath('claude:' + externalClaude) + '/workspace';
+    const nativeWorktree = await realpath(nativeCheckout);
+    const nativeHead = (await execute('git', ['-C', nativeCheckout, 'rev-parse', '--short', 'HEAD'])).stdout.trim();
+    assert.deepEqual(await request(nativeWorkspace), {
+      cwd: nativeCheckout, git: { worktree: nativeWorktree, branch: null, commit: nativeHead },
+    });
+    await execute('git', ['-C', nativeCheckout, 'switch', '-c', 'review/native']);
+    assert.deepEqual(await request(nativeWorkspace), {
+      cwd: nativeCheckout, git: { worktree: nativeWorktree, branch: 'review/native' },
+    });
+    await execute('git', ['-C', nativeCheckout, 'switch', '--detach']);
     const historyDiff = await request<NativeDiff>(nativePath(outsideCodex.id) + '/diff?turn=recorded');
     assert.equal(historyDiff.selected, 'recorded');
     assert.match(historyDiff.diff.patch, /\+recorded edit/);
@@ -562,6 +573,7 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     await Promise.all(standalone.map(async chat => {
       assert.equal(chat.projectId, chatGroup?.id);
       assert.equal(chat.base, null);
+      assert.deepEqual(await request(`/runs/${chat.id}/workspace`), { cwd: chat.worktree });
       await assert.rejects(execute('git', ['-C', chat.worktree, 'rev-parse', '--show-toplevel']));
       const first = await waitStatus(chat.id, 'reviewed');
       assert.ok(first.sessionId);
@@ -581,6 +593,10 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       assert.equal(attached.chatCwd, chat.worktree);
       assert.equal(attached.projectId, registered.id);
       assert.ok(attached.base);
+      const attachedHead = (await execute('git', ['-C', attached.worktree, 'rev-parse', '--short', 'HEAD'])).stdout.trim();
+      assert.deepEqual(await request(`/runs/${attached.id}/workspace`), {
+        cwd: chat.worktree, git: { worktree: await realpath(attached.worktree), branch: null, commit: attachedHead },
+      });
       assert.equal(await readFile(join(chat.worktree, 'earlier-note.txt'), 'utf8'), 'An artifact from the standalone conversation.');
       assert.deepEqual(await request<Log[]>('/runs/' + chat.id + '/logs'), events);
       await request('/runs/' + chat.id + '/follow-up', { prompt: 'Follow-up in the attached repo' });

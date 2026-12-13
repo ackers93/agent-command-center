@@ -47,5 +47,9 @@ export type State = {
 export type Diff = { status: string; patch: string; truncated: boolean };
 export type NativeReview = { id: string; sessionId: string; at: number; files: number; reviewedAt?: number };
 export type NativeDiff = { turns: NativeReview[]; selected: string; diff: Diff };
+export type SessionWorkspace = {
+  cwd: string;
+  git?: { worktree: string; branch: string | null; commit?: string };
+};
 
 export const canBulkArchive = (run: Run) => !run.archivedAt && run.status !== 'running' && run.status !== 'waiting';

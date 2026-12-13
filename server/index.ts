@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, supportsModelSelection, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State, type TrashItem } from '../src/types.ts';
+import { agents, canBulkArchive, supportsModelSelection, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type SessionWorkspace, type State, type TrashItem } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
@@ -201,6 +201,21 @@ await refreshProviders();
 
 function git(path: string, args: string[], maxBuffer = 3_000_000) {
   return execute('git', ['-C', path, ...args], { env: providerEnv, maxBuffer, timeout: 25_000 });
+}
+
+async function readSessionWorkspace(cwd: string, expectedWorktree?: string): Promise<SessionWorkspace> {
+  try {
+    const { stdout: root } = await git(expectedWorktree ?? cwd, ['rev-parse', '--show-toplevel']);
+    const worktree = root.slice(0, -1);
+    if (expectedWorktree && worktree !== await realpath(expectedWorktree)) return { cwd };
+    const branch = await git(worktree, ['symbolic-ref', '--quiet', 'HEAD']).then(
+      ({ stdout }) => stdout.trimEnd().replace(/^refs\/heads\//, ''),
+      error => { if (error.code === 1) return null; throw error; },
+    );
+    if (branch !== null) return { cwd, git: { worktree, branch } };
+    const { stdout: head } = await git(worktree, ['rev-parse', '--short', 'HEAD']);
+    return { cwd, git: { worktree, branch, commit: head.trim() } };
+  } catch { return { cwd }; }
 }
 
 async function readDiff(run: Run): Promise<Diff> {
@@ -685,6 +700,11 @@ app.get('/api/runs/:id/logs', req => {
   const after = z.coerce.number().int().min(0).default(0).parse((req.query as { after?: string }).after);
   return db.prepare('SELECT id, kind, text, at FROM logs WHERE run=? AND id>? ORDER BY id LIMIT 250').all(run.id, after);
 });
+app.get('/api/runs/:id/workspace', async (req, reply) => {
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
+  reply.header('Cache-Control', 'no-store');
+  return run.base === null ? { cwd: run.worktree } : readSessionWorkspace(run.chatCwd ?? run.worktree, run.worktree);
+});
 app.get('/api/runs/:id/diff', async req => {
   const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   if (run.base === null) throw new AppError(409, 'This chat has no Git repository.');
@@ -704,6 +724,12 @@ function getNativeSession(id: string) {
 }
 
 const nativeId = z.object({ id: z.string().min(1).max(200) });
+app.get('/api/native-sessions/:id/workspace', async (req, reply) => {
+  const { id } = nativeId.parse(req.params);
+  const session = getNativeSession(id);
+  reply.header('Cache-Control', 'no-store');
+  return readSessionWorkspace(session.cwd);
+});
 app.get('/api/native-sessions/:id/diff', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
   const { turn } = z.object({ turn: z.union([z.uuid(), z.literal('recorded')]).optional() }).parse(req.query);

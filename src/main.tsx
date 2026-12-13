@@ -7,7 +7,7 @@ import {
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status, TrashItem } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -631,6 +631,40 @@ function ModelButtons({ presets, model, disabled }: {
   </fieldset>;
 }
 
+function WorkspaceDetails({ endpoint, cwd, worktree }: { endpoint: string; cwd: string; worktree?: string }) {
+  const [workspace, setWorkspace] = useState<SessionWorkspace | null>();
+  useEffect(() => {
+    const controller = new AbortController();
+    let timer: ReturnType<typeof setTimeout> | undefined;
+    async function read() {
+      if (!document.hidden) {
+        try {
+          const result = await api<SessionWorkspace>(endpoint, undefined, undefined, controller.signal);
+          if (!controller.signal.aborted) setWorkspace(result);
+        } catch {
+          if (!controller.signal.aborted) setWorkspace(null);
+        }
+      }
+      if (!controller.signal.aborted) timer = setTimeout(read, 5000);
+    }
+    void read();
+    return () => { controller.abort(); clearTimeout(timer); };
+  }, [endpoint]);
+
+  const git = workspace?.git;
+  const checkout = git?.worktree ?? worktree;
+  const folder = workspace?.cwd ?? cwd;
+  let branch = 'Checking…';
+  if (git) branch = git.branch ?? `Detached HEAD · ${git.commit}`;
+  else if (workspace !== undefined) branch = workspace && !worktree ? 'No Git branch' : 'Unavailable';
+
+  return <dl className="workspace-details" aria-label="Session workspace">
+    {checkout && <><dt>Worktree</dt><dd>{checkout}</dd></>}
+    {folder !== checkout && <><dt>Working folder</dt><dd>{folder}</dd></>}
+    <dt>Branch</dt><dd>{branch}</dd>
+  </dl>;
+}
+
 function NativeSessionDetail({ session, project, expand, activeTurn, reviews, refresh }: {
   session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; reviews: NativeReview[];
   refresh: () => Promise<void>;
@@ -819,6 +853,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
           finishedTurn={finishedTurn} refresh={refresh} />}
       </details>}
     </div>}
+    <WorkspaceDetails key={session.cwd} endpoint={nativePath + '/workspace'} cwd={session.cwd} />
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
       <ModelField agent={session.agent} disabled={running || sending} />
       <div className="composer-controls">
@@ -965,6 +1000,8 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         {diff?.truncated && <p className="muted">This preview is trimmed. The full changes are in the run’s worktree.</p>}
       </div>}
       {error && <p role="alert" className="error">{error}</p>}
+      <WorkspaceDetails key={run.worktree} endpoint={`/runs/${run.id}/workspace`}
+        cwd={run.chatCwd ?? run.worktree} worktree={run.base === null ? undefined : run.worktree} />
       {run.archivedAt ? <div className="session-actions">
         <span className="muted">Archived session</span>
         <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
@@ -1287,7 +1324,10 @@ function App() {
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
           <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
           <ModelField key={chosenAgent} agent={chosenAgent} disabled={busy} />
-          {dialog === 'run' && <RunRepositoryField projects={data.projects} />}
+          {dialog === 'run' && <>
+            <RunRepositoryField projects={data.projects} />
+            <p className="form-note">A new run starts in a separate Git worktree with a detached HEAD.</p>
+          </>}
           <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
             placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus /></label>
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}

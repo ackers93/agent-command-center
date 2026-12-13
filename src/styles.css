@@ -264,6 +264,9 @@ code { font-size: .82em; }
 .event p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.2; font-size: 16px; }
 .event.tool p, .event.system p { font-family: ui-monospace, monospace; font-size: 11px; }
 .composer { display: grid; gap: 4px; }
+.workspace-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 0; padding: 4px 6px; border-left: 2px solid var(--line); background: var(--inset); font-size: 13px; }
+.workspace-details dt { color: var(--muted); }
+.workspace-details dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
 .model-choices { display: flex; flex-wrap: wrap; gap: 4px; }
 .model-choices button { flex: 1 0 auto; border: 1px solid var(--line); border-radius: 4px 2px; background: var(--inset); padding: 3px 6px; font-size: 14px; }
 .model-choices button:hover:not(:disabled), .model-choices button[aria-pressed=true] { border-color: var(--selected-line); background: var(--selected); }
@@ -463,9 +466,9 @@ legend { margin-bottom: 5px; }
 .conversation-messages > button { align-self: start; }
 .conversation-details { max-height: 48%; overflow: auto; color: var(--muted); }
 .conversation-details summary { cursor: pointer; padding: 3px; }
-.native-session-detail dl { margin: 12px 0; }
-.native-session-detail dt { color: var(--muted); }
-.native-session-detail dd { margin: 0 0 6px; font-family: ui-monospace, monospace; font-size: 12px; }
+.conversation-details dl { margin: 12px 0; }
+.conversation-details dt { color: var(--muted); }
+.conversation-details dd { margin: 0 0 6px; font-family: ui-monospace, monospace; font-size: 12px; }
 .project-review-grid { display: grid; grid-template-columns: minmax(0, 4fr) minmax(0, 7fr); gap: 10px; }
 .project-review-grid > .panel { display: flex; flex-direction: column; height: clamp(320px, 65svh, 850px); }
 .session-search { position: sticky; top: 0; margin: 0; min-width: 0; }
