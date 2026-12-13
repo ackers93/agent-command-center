@@ -6,7 +6,7 @@ import {
   Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
   Send, Square, Terminal, Trash2, X,
 } from 'lucide-react';
-import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
 import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
@@ -591,6 +591,46 @@ function NativeDiffPanel({ path, finishedTurn, initialTurn = '', refresh }: {
   </div>;
 }
 
+const modelPresets = {
+  claude: [
+    { label: 'Haiku', id: 'haiku' },
+    { label: 'Sonnet', id: 'sonnet' },
+    { label: 'Opus', id: 'opus' },
+  ],
+  codex: [
+    { label: 'Luna', id: 'gpt-6-luna' },
+    { label: 'Terra', id: 'gpt-6.1-terra' },
+    { label: 'Sol', id: 'gpt-6.2-sol' },
+    { label: 'Astra', id: 'gpt-6.3-astra' },
+  ],
+};
+
+function ModelField({ agent, model, disabled }: { agent: Agent; model?: string; disabled?: boolean }) {
+  if (!supportsModelSelection(agent)) return null;
+  return <ModelButtons presets={modelPresets[agent]} model={model} disabled={disabled} />;
+}
+
+function ModelButtons({ presets, model, disabled }: {
+  presets: { label: string; id: string }[]; model?: string; disabled?: boolean;
+}) {
+  const [selected, setSelected] = useState(() => model ? presets.find(preset => preset.id === model)?.id ?? null : undefined);
+  const [customModel, setCustomModel] = useState(() => selected === null ? model ?? '' : '');
+
+  return <fieldset disabled={disabled}>
+    <legend>Model</legend>
+    <div className="model-choices">
+      {presets.map(({ id, label }) => <button key={id} type="button" aria-pressed={selected === id}
+        onClick={() => setSelected(id)}>{label}</button>)}
+      <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
+    </div>
+    {selected === null
+      ? <input name="model" aria-label="Custom model ID" placeholder="Enter model ID" maxLength={256} required pattern={String.raw`\s*\S+\s*`}
+        value={customModel} onChange={event => setCustomModel(event.currentTarget.value)}
+        autoCapitalize="none" spellCheck={false} />
+      : selected && <input type="hidden" name="model" value={selected} />}
+  </fieldset>;
+}
+
 function NativeSessionDetail({ session, project, expand, activeTurn, reviews, refresh }: {
   session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; reviews: NativeReview[];
   refresh: () => Promise<void>;
@@ -698,12 +738,13 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   async function send(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
     if (running || sending || !draft.trim()) return;
+    const model = new FormData(event.currentTarget).get('model') ?? undefined;
     setSending(true);
     setFollowupError('');
     try {
       const uploaded = await uploadReferences(references);
       setReferences(uploaded);
-      const turn = await api<NativeTurn>(nativePath + '/follow-up', { prompt: draft, references: uploaded.map(reference => reference.id) });
+      const turn = await api<NativeTurn>(nativePath + '/follow-up', { prompt: draft, model, references: uploaded.map(reference => reference.id) });
       submittedDraft.current = { id: turn.id, prompt: draft, references: uploaded };
       followLive.current = true;
       setAccepted({ turn, previousId: activeTurn?.id });
@@ -779,6 +820,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
       </details>}
     </div>}
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
+      <ModelField agent={session.agent} disabled={running || sending} />
       <div className="composer-controls">
         <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={2}
           maxLength={16_000} value={draft} onChange={event => setDraft(event.target.value)} />
@@ -926,7 +968,11 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
       {run.archivedAt ? <div className="session-actions">
         <span className="muted">Archived session</span>
         <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
-      </div> : <form className="composer" onSubmit={event => { event.preventDefault(); if (followup.trim()) void act('follow-up', { prompt: followup }); }}>
+      </div> : <form className="composer" onSubmit={event => {
+        event.preventDefault();
+        if (followup.trim()) void act('follow-up', { prompt: followup, model: new FormData(event.currentTarget).get('model') ?? undefined });
+      }}>
+        <ModelField agent={run.agent} model={run.queuedModel ?? run.model} disabled={busy} />
         {run.queued && <p className="queued"><Clock size={14} /> Follow-up queued · {run.queued}</p>}
         <label className="sr-only" htmlFor="followup">Send a follow-up</label>
         <div className="composer-controls">
@@ -938,7 +984,10 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         </div>
         {run.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
         {run.status === 'running' && run.sessionId && followup.trim() && !references.length && <button type="button" className="text-button composer-extra"
-          disabled={busy} onClick={() => void act('redirect', { prompt: followup })}>Interrupt and steer</button>}
+          disabled={busy} onClick={event => {
+            const form = event.currentTarget.form;
+            if (form?.reportValidity()) void act('redirect', { prompt: followup, model: new FormData(form).get('model') ?? undefined });
+          }}>Interrupt and steer</button>}
         {run.status !== 'running' && <div className="session-actions">
           {needsAttention(run) && <button type="button" className="text-button"
             disabled={busy} onClick={() => void act('review')}><Check size={16} /> Mark reviewed</button>}
@@ -1079,7 +1128,7 @@ function App() {
         setReferences(uploaded);
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? { repositoryPath: form.get('path') } : {}),
-          task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
+          model: form.get('model') ?? undefined, task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
         });
         await refresh();
         setDialog(undefined);
@@ -1237,6 +1286,7 @@ function App() {
           <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
           <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
+          <ModelField key={chosenAgent} agent={chosenAgent} disabled={busy} />
           {dialog === 'run' && <RunRepositoryField projects={data.projects} />}
           <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
             placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus /></label>

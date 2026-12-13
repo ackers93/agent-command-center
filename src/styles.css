@@ -264,6 +264,9 @@ code { font-size: .82em; }
 .event p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.2; font-size: 16px; }
 .event.tool p, .event.system p { font-family: ui-monospace, monospace; font-size: 11px; }
 .composer { display: grid; gap: 4px; }
+.model-choices { display: flex; flex-wrap: wrap; gap: 4px; }
+.model-choices button { flex: 1 0 auto; border: 1px solid var(--line); border-radius: 4px 2px; background: var(--inset); padding: 3px 6px; font-size: 14px; }
+.model-choices button:hover:not(:disabled), .model-choices button[aria-pressed=true] { border-color: var(--selected-line); background: var(--selected); }
 .composer-controls { display: flex; gap: 5px; }
 .composer-controls textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 110px; padding: 6px 7px; margin: 0; resize: vertical; }
 .composer-controls button { flex: 0 0 auto; }
@@ -344,7 +347,7 @@ dialog::backdrop { background: #1814109e; }
 .modal-head h2 { font-size: 29px; }
 .modal-form { display: grid; gap: 12px; margin-top: 12px; }
 .modal-form label, legend { display: block; font-weight: 700; }
-input:not([type=checkbox]), select, textarea { display: block; width: 100%; background: var(--inset); color: var(--ink); border: 1px solid var(--line); border-radius: 4px 2px; margin-top: 5px; padding: 6px 7px; font-size: 16px; }
+input:not([type=checkbox], [type=range], [type=hidden]), select, textarea { display: block; width: 100%; background: var(--inset); color: var(--ink); border: 1px solid var(--line); border-radius: 4px 2px; margin-top: 5px; padding: 6px 7px; font-size: 16px; }
 textarea { resize: vertical; }
 ::placeholder { color: var(--muted); opacity: 1; }
 fieldset { min-width: 0; border: 0; margin: 0; padding: 0; }

@@ -3,6 +3,7 @@ export type RepositoryChoice = { path: string; label: string };
 export type FolderSuggestion = { name: string; path: string };
 export const agents = ['claude', 'codex', 'gemini'] as const;
 export type Agent = typeof agents[number];
+export const supportsModelSelection = (agent: Agent) => agent === 'claude' || agent === 'codex';
 export const names: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 export type Status = 'running' | 'waiting' | 'review' | 'failed' | 'stopped' | 'reviewed';
 export type Project = { id: string; name: string; path: string; historyOnly?: boolean; standalone?: boolean };
@@ -11,8 +12,9 @@ export type Run = {
   id: string; projectId: string; agent: Agent; title: string; task: string;
   status: Status; updated: number; created: number; base: string | null; worktree: string;
   chatCwd?: string;
+  model?: string;
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
-  sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[];
+  sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[]; queuedModel?: string;
 };
 export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system' | 'image' | 'reference'; text: string; at: number };
 export type NativeSession = {

@@ -11,7 +11,7 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State, type TrashItem } from '../src/types.ts';
+import { agents, canBulkArchive, supportsModelSelection, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type State, type TrashItem } from '../src/types.ts';
 import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
@@ -339,13 +339,17 @@ async function runTurn(run: Run, prompt: string, references: string[] = []) {
       if (latest.status === 'failed') log(latest, 'system', `Agent exited (${signal ?? code ?? 'error'}).`);
       const next = latest.queued;
       const nextImages = latest.queuedImages;
+      const nextModel = latest.queuedModel;
       latest.queued = null;
       delete latest.queuedImages;
+      delete latest.queuedModel;
       if (next && active.interruption !== 'stop' && latest.sessionId && latest.status !== 'failed') {
+        if (nextModel !== undefined) latest.model = nextModel || undefined;
         void runTurn(latest, next, nextImages);
       } else {
         if (next && active.interruption !== 'stop') {
           latest.queued = next;
+          latest.queuedModel = nextModel;
           if (nextImages?.length) latest.queuedImages = nextImages;
           log(latest, 'system', 'The follow-up is saved. Send it again once the agent can resume.');
         }
@@ -574,7 +578,14 @@ app.delete('/api/mcps/:id', async req => {
   return { ok: true };
 });
 
+const modelSchema = z.string().trim().max(256).regex(/^(?:[^\s\p{Cc}-][^\s\p{Cc}]*)?$/u, 'Enter a model ID without spaces.').optional();
+
+function checkModel(agent: Run['agent'], model?: string) {
+  if (model && !supportsModelSelection(agent)) throw new AppError(400, 'Model selection is available for Claude and Codex.');
+}
+
 const sessionInput = z.object({
+  model: modelSchema,
   agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]), references: referenceSchema,
 });
 const repositoryInput = sessionInput.extend({
@@ -583,6 +594,7 @@ const repositoryInput = sessionInput.extend({
 
 async function startSession(input: z.infer<typeof sessionInput>, repository?: { projectId?: string; repositoryPath?: string }) {
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
+  checkModel(input.agent, input.model);
   const savedProject = repository?.projectId ? listProjects().find(candidate => candidate.id === repository.projectId) : undefined;
   if (repository?.projectId && !savedProject) throw new AppError(404, 'Project not found.');
   const mcps = listMcps().filter(server => input.mcpIds.includes(server.id));
@@ -613,7 +625,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: { 
       project = registerProject(chatRoot, 'Standalone chats');
     }
     const run: Run = {
-      id, projectId: project.id, agent: input.agent, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
+      id, projectId: project.id, agent: input.agent, model: input.model || undefined, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
       status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
     };
     saveRun(run);
@@ -727,7 +739,7 @@ app.get('/api/native-sessions/:id/live', async (req, reply) => {
 
 app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
-  const { prompt, references } = z.object({ prompt: promptSchema, references: referenceSchema }).parse(req.body);
+  const { prompt, references, model } = z.object({ prompt: promptSchema, references: referenceSchema, model: modelSchema }).parse(req.body);
   const session = getNativeSession(id);
   if (session.archivedAt) throw new AppError(409, 'Restore this chat in its original agent before continuing.');
   if (!idSchema.safeParse(session.sessionId).success) throw new AppError(409, 'This chat has no supported native session ID.');
@@ -808,13 +820,13 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       const cancel = new AbortController();
       attach(undefined, () => cancel.abort());
       void streamCodexTurn(session, executable, prompt, output, cancel.signal,
-        child => { if (active) active.child = child; }, referencePaths)
+        child => { if (active) active.child = child; }, referencePaths, model)
         .then(() => finish(false), error => {
           inspect(error instanceof Error ? error.message : undefined);
           return finish(true, error instanceof CodexChatInUse ? error : undefined);
         });
     } else {
-      const { args, env } = nativeClaudeResume(session.sessionId);
+      const { args, env } = nativeClaudeResume(session.sessionId, model);
       const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
       attach(child);
       let resumed = false;
@@ -956,8 +968,9 @@ app.post('/api/projects/:id/archive-finished', async req => {
 
 app.post('/api/runs/:id/follow-up', async req => {
   const id = idSchema.parse((req.params as { id: string }).id);
-  const { prompt, references } = z.object({ prompt: promptSchema, references: referenceSchema }).parse(req.body);
+  const { prompt, references, model } = z.object({ prompt: promptSchema, references: referenceSchema, model: modelSchema }).parse(req.body);
   const initial = visibleRun(id);
+  checkModel(initial.agent, model);
   if (references.length) await resolveImages(initial.agent, references);
   const run = visibleRun(id);
   if (run.archivedAt) throw new AppError(409, 'Restore this session before continuing it.');
@@ -965,12 +978,15 @@ app.post('/api/runs/:id/follow-up', async req => {
   if (run.status === 'running') {
     run.queued = prompt;
     run.queuedImages = references;
+    run.queuedModel = model;
     update(run);
   } else {
     if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
     
     run.queued = null;
     delete run.queuedImages;
+    delete run.queuedModel;
+    if (model !== undefined) run.model = model || undefined;
     void runTurn(run, prompt, references);
   }
   return { ok: true };
@@ -981,6 +997,7 @@ app.post('/api/runs/:id/stop', async req => {
   if (!active) throw new AppError(409, 'This run is no longer active.');
   active.interruption = 'stop';
   run.queued = null;
+  delete run.queuedModel;
   delete run.queuedImages;
   update(run);
   if (active.cancel && run.sessionId) active.cancel(run.sessionId);
@@ -992,11 +1009,13 @@ app.post('/api/runs/:id/stop', async req => {
 });
 app.post('/api/runs/:id/redirect', async req => {
   const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
-  const { prompt } = z.object({ prompt: promptSchema }).parse(req.body);
+  const { prompt, model } = z.object({ prompt: promptSchema, model: modelSchema }).parse(req.body);
+  checkModel(run.agent, model);
   const active = processes.get(run.id);
   if (!active || !run.sessionId || active.interruption) throw new AppError(409, 'Wait until the agent opens a session before interrupting.');
   active.interruption = 'redirect';
   run.queued = prompt;
+  run.queuedModel = model;
   delete run.queuedImages;
   update(run);
   if (active.cancel) active.cancel(run.sessionId);

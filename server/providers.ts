@@ -65,9 +65,10 @@ export function signedInEnv() {
   return env;
 }
 
-export function nativeClaudeResume(sessionId: string) {
+export function nativeClaudeResume(sessionId: string, model?: string) {
   const args = ['--print', '--output-format', 'stream-json', '--verbose', '--include-partial-messages',
     '--permission-mode', 'default', '--resume', sessionId];
+  if (model) args.push('--model', model);
   return { args, env: signedInEnv() };
 }
 
@@ -83,6 +84,7 @@ export function invocation(run: Run, prompt: string, referencePaths: string[] = 
     }]));
     const args = ['--print', '--output-format', 'stream-json', '--verbose', '--permission-mode', 'acceptEdits',
       '--strict-mcp-config', '--mcp-config', JSON.stringify({ mcpServers })];
+    if (run.model) args.push('--model', run.model);
     args.push(...(run.sessionId ? ['--resume', run.sessionId] : ['--session-id', run.id]), '--', prompt);
     return { args, env };
   }
@@ -94,6 +96,7 @@ export function invocation(run: Run, prompt: string, referencePaths: string[] = 
       if (server.tokenEnv) args.push('-c', `mcp_servers.${server.name}.bearer_token_env_var=${JSON.stringify(server.tokenEnv)}`);
     }
     if (run.sessionId) args.push('resume', run.sessionId);
+    if (run.model) args.push('--model', run.model);
     if (run.base === null || run.chatCwd) args.push('--skip-git-repo-check');
     for (const path of referencePaths) args.push('--image', path);
     args.push('--', prompt);

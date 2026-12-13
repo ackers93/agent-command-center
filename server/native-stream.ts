@@ -77,7 +77,7 @@ type CodexNotification = {
 type CodexThread = { thread: { id: string; status?: { type: string } } };
 
 export async function streamCodexTurn(session: NativeSession, executable: string, prompt: string, output: NativeOutput,
-  signal: AbortSignal, onChild: (child: ChildProcess) => void, references: string[] = []) {
+  signal: AbortSignal, onChild: (child: ChildProcess) => void, references: string[] = [], model?: string) {
   const threadId = session.sessionId;
   let starting = false;
   let turnId: string | undefined;
@@ -131,6 +131,7 @@ export async function streamCodexTurn(session: NativeSession, executable: string
       output.activity('Working…');
       starting = true;
       const started = await request<{ turn: CodexTurn }>('turn/start', {
+        ...(model ? { model } : {}),
         threadId, input: [{ type: 'text', text: prompt, text_elements: [] }, ...references.map(path => ({ type: 'localImage', path }))],
         ...(socket ? {} : { cwd: session.cwd }),
       });
