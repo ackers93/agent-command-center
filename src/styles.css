@@ -264,9 +264,6 @@ code { font-size: .82em; }
 .event p { white-space: pre-wrap; overflow-wrap: anywhere; line-height: 1.2; font-size: 16px; }
 .event.tool p, .event.system p { font-family: ui-monospace, monospace; font-size: 11px; }
 .composer { display: grid; gap: 4px; }
-.workspace-details { display: grid; grid-template-columns: auto minmax(0, 1fr); gap: 2px 8px; margin: 0; padding: 4px 6px; border-left: 2px solid var(--line); background: var(--inset); font-size: 13px; }
-.workspace-details dt { color: var(--muted); }
-.workspace-details dd { margin: 0; overflow-wrap: anywhere; user-select: text; }
 .model-choices { display: flex; flex-wrap: wrap; gap: 4px; }
 .model-choices button { flex: 1 0 auto; border: 1px solid var(--line); border-radius: 4px 2px; background: var(--inset); padding: 3px 6px; font-size: 14px; }
 .model-choices button:hover:not(:disabled), .model-choices button[aria-pressed=true] { border-color: var(--selected-line); background: var(--selected); }
@@ -378,7 +375,6 @@ legend { margin-bottom: 5px; }
   .main-overview { padding-top: clamp(90px, 24svh, 185px); }
   .dashboard-grid { grid-template-columns: minmax(0, 1fr); }
   .dashboard-grid > .panel { height: auto; min-height: 0; }
-  .dashboard-grid > .activity-panel { height: clamp(260px, 44svh, 410px); }
   .agent-roster { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); }
   .agent-row { grid-template-columns: auto minmax(0, 1fr); padding: 5px; }
   .agent-state { grid-column: 2; padding-left: 3px; }
@@ -444,7 +440,7 @@ legend { margin-bottom: 5px; }
 .project-archive .session-list-row { margin-top: 4px; }
 .archive-finished { justify-self: start; font-size: 14px; min-height: 25px; }
 .task-bar .rename-session { margin-left: auto; width: 25px; height: 24px; }
-.session-list-row { display: grid; grid-template-columns: minmax(0, 1fr) auto auto; align-items: stretch; gap: 4px; }
+.session-list-row { display: grid; grid-template-columns: minmax(0, 1fr) repeat(3, auto); align-items: stretch; gap: 4px; }
 .session-list-row > .icon-button { width: 27px; height: auto; min-height: 29px; }
 .project-row { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 4px; }
 .project-row > .icon-button { width: 29px; height: auto; }
@@ -495,7 +491,7 @@ legend { margin-bottom: 5px; }
     grid-template-rows: minmax(390px, 1fr) auto;
   }
   .dashboard-grid > .panel { height: auto; min-height: 0; }
-  .dashboard-grid > .project-panel, .dashboard-grid > .activity-panel { contain: size; }
+  .dashboard-grid > .project-panel { height: clamp(390px, 54svh, 640px); }
   .dashboard-grid > .inbox-panel { grid-column: 1 / -1; }
   .dashboard-grid .inbox-body { max-height: 245px; }
   .dashboard-grid .inbox-body .empty { min-height: 92px; }
@@ -505,8 +501,54 @@ legend { margin-bottom: 5px; }
 
 @media (orientation: portrait) and (max-width: 790px) {
   .main-overview { align-items: start; padding-top: clamp(45px, 12svh, 140px); }
-  .dashboard-grid > .activity-panel { height: clamp(300px, 51svh, 630px); }
-  .project-review-grid > .activity-panel, .project-review-grid > .inbox-review { height: clamp(340px, 68svh, 900px); }
+  .project-review-grid > .inbox-review { height: clamp(340px, 68svh, 900px); }
+}
+
+.session-layout { align-items: start; }
+.session-panels { display: grid; min-width: 0; gap: inherit; container-type: inline-size; }
+.session-panels > .activity-panel {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--line);
+  scroll-margin-block: 8px;
+}
+.session-panels > .activity-panel[data-collapsed="false"] { min-height: clamp(380px, 49svh, 540px); }
+.session-panels > .activity-panel[data-active="true"] { border-color: var(--selected-line); }
+.session-panels > .session-placeholder { height: clamp(260px, 39svh, 400px); }
+.session-panel-body:not([hidden]) { display: flex; flex: 1; flex-direction: column; min-height: 0; }
+.activity-head > div:first-child { flex: 1; }
+.workspace-summary { display: flex; gap: 8px; min-width: 0; max-width: 50%; font-size: 13px; }
+.workspace-summary > span { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.workspace-summary svg { flex-shrink: 0; }
+.workspace-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.collapsed-session-title { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+@container (max-width: 440px) {
+  .activity-head > div:first-child { flex-wrap: wrap; column-gap: 6px; row-gap: 3px; }
+  .workspace-summary { order: 1; flex-basis: 100%; max-width: 100%; padding-inline-start: 5px; }
+}
+.session-panels .timeline, .session-panels .diff-panel { flex: 1 0 auto; height: clamp(110px, 19svh, 230px); }
+.session-panels .task-bar, .session-panels .conversation-header { flex-wrap: wrap; }
+.session-panels .task-bar > strong, .session-panels .conversation-header h3 { flex: 1 1 120px; }
+.panel-select {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 2px 5px;
+  border: 1px solid transparent;
+  border-radius: 4px 2px;
+  background: transparent;
+  color: inherit;
+  font: inherit;
+}
+.panel-select:hover, .panel-select[aria-pressed="true"] {
+  border-color: currentColor;
+  background: color-mix(in srgb, var(--heading-ink) 12%, transparent);
+}
+.session-list-row > .open-above { color: var(--ink); background: var(--selected); }
+.session-list-row > .open-above:hover { border-color: var(--selected-line); }
+
+@media (min-width: 791px) {
+  .session-layout > .project-panel, .session-layout > .inbox-panel { position: sticky; top: 8px; }
 }
 
 @media (orientation: portrait) and (max-width: 560px) {
@@ -591,3 +633,11 @@ legend { margin-bottom: 5px; }
 .github-review-list > li { display: grid; justify-items: start; gap: 6px; padding: 10px; border: 1px solid var(--line); border-radius: 8px; }
 .github-comment { width: 100%; padding-top: 6px; border-top: 1px solid var(--line); }
 .github-comment p { white-space: pre-wrap; }
+
+.jira-intake { display: grid; gap: 8px; justify-items: start; }
+.jira-intake label { width: 100%; }
+
+.jira-tickets { width: 100%; max-height: 220px; overflow: auto; list-style: none; padding: 0; margin: 0; }
+.jira-tickets li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
+.jira-tickets small { display: block; color: var(--muted); }
+.jira-intake button[aria-pressed=true] { background: var(--selected); border-color: var(--selected-line); }

@@ -20,6 +20,7 @@ import { readNativeConversation } from './native-conversation.ts';
 import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from './native-stream.ts';
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
+import { importJiraIssue, jiraIssueLink, JiraIntakeError, listJiraIssues } from './jira.ts';
 import { githubPullRequest, GitHubReviewError, loadGitHubReview } from './github-review.ts';
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
@@ -620,8 +621,31 @@ const sessionInput = z.object({
   model: modelSchema,
   agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]), references: referenceSchema,
 });
+app.get('/api/jira/issues', async (req, reply) => {
+  const { scope } = z.object({ scope: z.enum(['assigned', 'recent']).default('assigned') }).parse(req.query);
+  reply.header('Cache-Control', 'no-store');
+  try { return await listJiraIssues(data, scope); }
+  catch (error) {
+    if (error instanceof JiraIntakeError) throw new AppError(error.status, error.message);
+    throw error;
+  }
+});
+
+app.post('/api/jira/issue', async (req, reply) => {
+  const { url } = z.object({ url: z.string().trim().max(2048) }).strict().parse(req.body);
+  const ticket = jiraIssueLink(url);
+  if (!ticket) throw new AppError(400, 'Enter a Jira Cloud ticket URL.');
+  reply.header('Cache-Control', 'no-store');
+  try { return await importJiraIssue(data, ticket); }
+  catch (error) {
+    if (error instanceof JiraIntakeError) throw new AppError(error.status, error.message);
+    throw error;
+  }
+});
+
 const repositoryInput = sessionInput.extend({
   projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
+  jiraIssueUrl: z.string().trim().max(2048).refine(url => !!jiraIssueLink(url), 'Enter a Jira Cloud ticket URL.').optional(),
   workspaceMode: z.enum(['local', 'worktree']).default('worktree'),
   allowGitWrites: z.boolean().default(false),
 }).refine(value => Boolean(value.projectId) !== Boolean(value.repositoryPath), 'Choose a Git repository for this run.')
@@ -673,6 +697,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: z.
     const run: Run = {
       id, projectId: project.id, agent: input.agent, model: input.model || undefined, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
       status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
+      jiraIssue: repository?.jiraIssueUrl ? jiraIssueLink(repository.jiraIssueUrl) ?? undefined : undefined,
       workspaceMode: repository?.workspaceMode, allowGitWrites: repository?.allowGitWrites || undefined,
     };
     saveRun(run);

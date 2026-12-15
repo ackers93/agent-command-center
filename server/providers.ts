@@ -9,7 +9,7 @@ import type { Agent, Log, Run } from '../src/types.ts';
 
 export const execute = promisify(execFile);
 export const providerEnv = { ...process.env };
-for (const key of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'GEMINI_CLI']) {
+for (const key of ['CLAUDECODE', 'CLAUDE_CODE_ENTRYPOINT', 'CODEX_THREAD_ID', 'CODEX_SANDBOX', 'CODEX_SANDBOX_NETWORK_DISABLED', 'GEMINI_CLI', 'VILLAGE_JIRA_TOKEN']) {
   delete providerEnv[key];
 }
 providerEnv.PATH = [process.env.PATH, fileURLToPath(new URL('../.local/providers/node_modules/.bin', import.meta.url)), join(homedir(), '.local/bin'), '/opt/homebrew/bin', '/usr/local/bin', '/usr/bin', '/bin'].filter(Boolean).join(delimiter);

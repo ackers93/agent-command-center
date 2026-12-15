@@ -2,12 +2,12 @@ import { StrictMode, useCallback, useEffect, useId, useRef, useState } from 'rea
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, Check, ChevronRight, Clock,
-  Code2, FolderGit2, FolderOpen, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
-  Send, Square, Terminal, FlaskConical, Trash2, X,
+  Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, Check, ChevronDown, ChevronRight, Clock,
+  Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
+  Send, Square, SquarePlus, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, GitHubReview, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, JiraTicketSummary, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -20,7 +20,10 @@ import { Backgrounds } from './backgrounds.tsx';
 type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
 type ActivityTab = 'activity' | 'diff' | 'github';
-type Selection = { agent: Agent; runId?: string; tab: ActivityTab; reviewTurnId?: string };
+type Placement = 'replace' | 'above';
+type SessionPanel = { sessionId: string; tab: ActivityTab; collapsed?: boolean };
+type SessionWorkspaceView = { panels: SessionPanel[]; activeId?: string };
+const sessionPanelId = (id: string) => 'session-panel-' + id;
 type InboxEntry = { kind: 'run'; run: Run } | { kind: 'native'; session: NativeSession; review: NativeReview };
 const nav = [
   { id: 'overview', label: 'Overview', icon: House },
@@ -36,6 +39,11 @@ const statuses: Record<Status, string> = {
 };
 const needsAttention = (run: Run) => !run.archivedAt && ['waiting', 'review', 'failed', 'stopped'].includes(run.status);
 const runStatusLabel = (run: Run) => run.base === null && run.status === 'reviewed' ? 'Reply ready' : statuses[run.status];
+function NativeStatusChip({ turn }: { turn?: NativeTurn }) {
+  if (!turn) return <StatusChip status="reviewed" label="No tracked turn" />;
+  if (turn.status === 'completed') return <StatusChip status="reviewed" label="Reply ready" />;
+  return <StatusChip status={turn.status} />;
+}
 const listings: Record<Agent, { setup: string; command: string }> = {
   claude: { setup: 'Install Claude Code', command: 'claude auth login' },
   codex: { setup: 'Install Codex CLI', command: 'codex login' },
@@ -59,7 +67,11 @@ async function api<T>(path: string, body?: unknown, method?: string, signal?: Ab
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    const value = await response.json().catch(() => ({})) as { error?: string };
+    const value = await response.json().catch(() => ({})) as { error?: string; message?: string };
+    if (path.startsWith('/jira/issue') && response.status === 404 &&
+        (value.error === 'Not Found' || value.message?.startsWith('Route POST:/api/jira/issue not found'))) {
+      throw new Error('The running dashboard server does not have Jira import yet. Stop the existing runner and reopen Agent Dashboard.');
+    }
     throw new Error(value.error ?? 'Could not reach the local runner.');
   }
   return response.json() as Promise<T>;
@@ -106,9 +118,9 @@ type TrashTarget = Pick<TrashItem, 'kind' | 'id' | 'title'>;
 type ProjectFilters = { sort: 'name' | 'reverse' | 'recent' | 'count'; folders: 'all' | 'git' | 'history'; agent: 'all' | Agent };
 const defaultFilters: ProjectFilters = { sort: 'name', folders: 'all', agent: 'all' };
 
-function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, refresh, loading, filters, setFilters, onTrash }: {
+function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, openAbove, refresh, loading, filters, setFilters, onTrash }: {
   projects: Project[]; sessions: ProjectSession[]; workspaceRoot: string; selected?: ProjectSession;
-  open: (session: ProjectSession) => void; refresh: () => Promise<void>; loading?: boolean;
+  open: (session: ProjectSession) => void; openAbove: (session: ProjectSession) => void; refresh: () => Promise<void>; loading?: boolean;
   filters?: ProjectFilters; setFilters?: (filters: ProjectFilters) => void; onTrash: (target: TrashTarget) => void;
 }) {
   const [expanded, setExpanded] = useState<Record<string, boolean>>({});
@@ -152,12 +164,14 @@ function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, re
     const native = isNativeSession(run);
     return <div className="session-list-row" key={run.id}>
       <button className="project-session" type="button" aria-current={selected?.id === run.id ? 'true' : undefined}
-        title={`${run.title} · ${names[run.agent]} · ${native ? 'Native session' : runStatusLabel(run)}`} onClick={() => open(run)}>
+        title={`${run.title} · ${names[run.agent]} · ${native ? 'Native session' : runStatusLabel(run)} · Open in selected panel`} onClick={() => open(run)}>
         <AgentIcon agent={run.agent} small />
         <span className="sr-only">{names[run.agent]}:</span><span className="session-name">{run.title}</span>
         {native ? <span className="native-badge">Native</span>
           : !run.archivedAt && <i className={`run-diamond ${run.status}`} aria-label={runStatusLabel(run)} />}
       </button>
+      <button className="icon-button open-above" type="button" title="Open in a panel above"
+        aria-label={`Open ${run.title} in a panel above`} onClick={() => openAbove(run)}><SquarePlus size={15} /></button>
       <button className="icon-button" type="button" title="Rename session" aria-label={`Rename ${run.title}`} onClick={() => setRenameRun(run)}>
         <Pencil size={14} />
       </button>
@@ -171,8 +185,10 @@ function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, re
     if ((folders === 'git' && project.historyOnly) || (folders === 'history' && !project.historyOnly)) return [];
     const folderText = (project.name + ' ' + project.path).toLowerCase();
     const matches = (text: string) => terms.every(term => text.includes(term));
-    const sessions = (byProject.get(project.id) ?? []).filter(run =>
-      (agent === 'all' || run.agent === agent) && matches(folderText + ' ' + run.title.toLowerCase()))
+    const sessions = (byProject.get(project.id) ?? []).filter(run => {
+      const ticketKey = isNativeSession(run) ? '' : run.jiraIssue?.key ?? '';
+      return (agent === 'all' || run.agent === agent) && matches(`${folderText} ${run.title} ${ticketKey}`.toLowerCase());
+    })
       .sort((a, b) => b.updated - a.updated);
     return sessions.length || (agent === 'all' && matches(folderText)) ? [{ project, sessions }] : [];
   }).sort((a, b) => {
@@ -663,8 +679,8 @@ function ModelButtons({ presets, model, disabled }: {
   </fieldset>;
 }
 
-function WorkspaceDetails({ endpoint, cwd, worktree, local }: { endpoint: string; cwd: string; worktree?: string; local?: boolean }) {
-  const [workspace, setWorkspace] = useState<SessionWorkspace | null>();
+function WorkspaceSummary({ endpoint, worktree }: { endpoint: string; worktree?: string }) {
+  const [git, setGit] = useState<SessionWorkspace['git']>();
   useEffect(() => {
     const controller = new AbortController();
     let timer: ReturnType<typeof setTimeout> | undefined;
@@ -672,9 +688,9 @@ function WorkspaceDetails({ endpoint, cwd, worktree, local }: { endpoint: string
       if (!document.hidden) {
         try {
           const result = await api<SessionWorkspace>(endpoint, undefined, undefined, controller.signal);
-          if (!controller.signal.aborted) setWorkspace(result);
+          if (!controller.signal.aborted) setGit(result.git);
         } catch {
-          if (!controller.signal.aborted) setWorkspace(null);
+          if (!controller.signal.aborted) setGit(undefined);
         }
       }
       if (!controller.signal.aborted) timer = setTimeout(read, 5000);
@@ -683,18 +699,15 @@ function WorkspaceDetails({ endpoint, cwd, worktree, local }: { endpoint: string
     return () => { controller.abort(); clearTimeout(timer); };
   }, [endpoint]);
 
-  const git = workspace?.git;
-  const checkout = git?.worktree ?? worktree;
-  const folder = workspace?.cwd ?? cwd;
-  let branch = 'Checking…';
-  if (git) branch = git.branch ?? `Detached HEAD · ${git.commit}`;
-  else if (workspace !== undefined) branch = workspace && !worktree ? 'No Git branch' : 'Unavailable';
-
-  return <dl className="workspace-details" aria-label="Session workspace">
-    {checkout && <><dt>{local ? 'Local checkout' : 'Worktree'}</dt><dd>{checkout}</dd></>}
-    {folder !== checkout && <><dt>Working folder</dt><dd>{folder}</dd></>}
-    <dt>Branch</dt><dd>{branch}</dd>
-  </dl>;
+  const name = (git?.worktree ?? worktree)?.split('/').filter(Boolean).at(-1);
+  if (!name) return null;
+  const branch = git?.branch ?? (git?.commit ? `Detached HEAD · ${git.commit}` : undefined);
+  return <span className="workspace-summary" role="group" aria-label="Session workspace">
+    <span title={`Worktree: ${name}`}><FolderGit2 size={13} aria-hidden="true" />
+      <span className="workspace-name"><span className="sr-only">Worktree </span>{name}</span></span>
+    {branch && <span title={`Branch: ${branch}`}><GitBranch size={13} aria-hidden="true" />
+      <span className="workspace-name"><span className="sr-only">Branch </span>{branch}</span></span>}
+  </span>;
 }
 
 function NativeSessionDetail({ session, project, expand, activeTurn, reviews, refresh }: {
@@ -712,6 +725,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   const [draft, setDraft] = useState('');
   const [references, setReferences] = useState<Reference[]>([]);
   const [sending, setSending] = useState(false);
+  const [jiraLoading, setJiraLoading] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [followupError, setFollowupError] = useState('');
   const [accepted, setAccepted] = useState<{ turn: NativeTurn; previousId?: string }>();
@@ -885,15 +899,15 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
           finishedTurn={finishedTurn} refresh={refresh} />}
       </details>}
     </div>}
-    <WorkspaceDetails key={session.cwd} endpoint={nativePath + '/workspace'} cwd={session.cwd} />
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
       <ModelField agent={session.agent} disabled={running || sending} />
+      <JiraPicker disabled={running || sending} onLoading={setJiraLoading} onPick={issue => setDraft(appendJiraDraft(draft, issue))} />
       <div className="composer-controls">
         <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={2}
           maxLength={16_000} value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={submitMessageOnEnter} />
         {running ? <button type="button" className="secondary stop-button" disabled={stopping} onClick={() => void stop()}>
           <Square size={15} /> {stopping ? 'Stopping…' : 'Stop'}</button>
-          : <button type="submit" className="primary" disabled={sending || !draft.trim()}><Send size={15} /> Send</button>}
+          : <button type="submit" className="primary" disabled={sending || jiraLoading || !draft.trim()}><Send size={15} /> Send</button>}
       </div>
       {session.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={running || sending} />}
       {(sending || running || turn?.status === 'stopped') && <p className="muted" role="status">
@@ -921,6 +935,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   const [followup, setFollowup] = useState(run.queued ?? '');
   const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
+  const [jiraLoading, setJiraLoading] = useState(false);
   const [error, setError] = useState('');
   const [diffError, setDiffError] = useState('');
   const [renaming, setRenaming] = useState(false);
@@ -1007,6 +1022,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
       ? [...current, { id, name: 'Image from chat' }] : current);
   }
 
+  const followupId = useId();
   const standalone = run.base === null;
   const conversational = standalone || !!run.chatCwd;
   const grouped: Log[] = [];
@@ -1028,6 +1044,8 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         <button type="button" aria-pressed={tab === 'github'} onClick={() => setTab?.('github')}>GitHub</button>
       </div>}
     </div>
+    {run.jiraIssue && <p className="attached-repo"><a href={run.jiraIssue.url} target="_blank" rel="noreferrer"
+      aria-label={`Open Jira ticket ${run.jiraIssue.key}`}>{run.jiraIssue.key}</a></p>}
     {run.chatCwd && <p className="attached-repo muted" title={run.worktree}><FolderGit2 size={14} /> {repositoryName ?? 'Attached repository'}</p>}
     {renaming && <RenameSessionDialog run={run} refresh={refresh} close={() => setRenaming(false)} />}
     {standalone || tab === 'activity' ? <div className="timeline" ref={timeline} aria-label={conversational ? 'Conversation' : 'Run activity'} tabIndex={0}
@@ -1056,23 +1074,25 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         {diff?.truncated && <p className="muted">This preview is trimmed. Open the checkout to see the full diff.</p>}
       </div>}
       {error && <p role="alert" className="error">{error}</p>}
-      <WorkspaceDetails key={run.worktree} endpoint={`/runs/${run.id}/workspace`}
-        cwd={run.chatCwd ?? run.worktree} worktree={run.base === null ? undefined : run.worktree} local={run.workspaceMode === 'local'} />
       {run.archivedAt ? <div className="session-actions">
         <span className="muted">Archived session</span>
         <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
       </div> : <form className="composer" onSubmit={event => {
         event.preventDefault();
-        if (followup.trim()) void act('follow-up', { prompt: followup, model: new FormData(event.currentTarget).get('model') ?? undefined });
+        if (!jiraLoading && followup.trim()) void act('follow-up', { prompt: followup, model: new FormData(event.currentTarget).get('model') ?? undefined });
       }}>
         <ModelField agent={run.agent} model={run.queuedModel ?? run.model} disabled={busy} />
+        <JiraPicker disabled={busy} onLoading={setJiraLoading} onPick={issue => {
+          setFollowup(appendJiraDraft(followup, issue));
+          composer.current?.focus();
+        }} />
         {run.queued && <p className="queued"><Clock size={14} /> Follow-up queued · {run.queued}</p>}
-        <label className="sr-only" htmlFor="followup">Send a follow-up</label>
+        <label className="sr-only" htmlFor={followupId}>Send a follow-up</label>
         <div className="composer-controls">
-          <textarea id="followup" ref={composer} value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
+          <textarea id={followupId} ref={composer} value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
             placeholder={conversational ? `Message ${names[run.agent]}…` : run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
-            onKeyDown={event => { if (conversational || event.metaKey || event.ctrlKey) submitMessageOnEnter(event); }} />
-          <button type="submit" className="primary" disabled={busy || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
+            onKeyDown={submitMessageOnEnter} />
+          <button type="submit" className="primary" disabled={busy || jiraLoading || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
           {run.status === 'running' && <button type="button" className="secondary stop-button" disabled={busy} onClick={() => void act('stop')} aria-label="Stop run"><Square size={13} /> Stop</button>}
         </div>
         {run.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
@@ -1090,6 +1110,117 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         </div>}
       </form>}
   </div>;
+}
+
+function appendJiraDraft(draft: string, ticket: JiraIssueDraft) {
+  const next = draft.trim() ? `${draft}\n\n${ticket.task}` : ticket.task;
+  if (next.length > 16000) throw new Error('The combined draft is too long. Shorten it before adding the ticket.');
+  return next;
+}
+
+function JiraPicker({ disabled, onPick, onLoading }: {
+  disabled: boolean; onPick: (ticket: JiraIssueDraft) => void; onLoading?: (loading: boolean) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [scope, setScope] = useState<'assigned' | 'recent'>('assigned');
+  const [tickets, setTickets] = useState<JiraTicketSummary[]>();
+  const [url, setUrl] = useState('');
+  const [error, setError] = useState('');
+  const [listError, setListError] = useState('');
+  const [loading, setLoading] = useState(false);
+  const request = useRef<AbortController>(null);
+  const currentPick = useRef(onPick);
+  useEffect(() => { currentPick.current = onPick; }, [onPick]);
+  useEffect(() => () => request.current?.abort(), []);
+  useEffect(() => {
+    if (!open) return;
+    const controller = new AbortController();
+    setTickets(undefined);
+    setListError('');
+    api<JiraTicketSummary[]>('/jira/issues?scope=' + scope, undefined, 'GET', controller.signal)
+      .then(items => { if (!controller.signal.aborted) setTickets(items); })
+      .catch(error => { if (!controller.signal.aborted) setListError(error.message); });
+    return () => controller.abort();
+  }, [open, scope]);
+
+  async function pick(link: string) {
+    if (request.current || disabled || !link.trim()) return;
+    const controller = new AbortController();
+    request.current = controller;
+    setError('');
+    setLoading(true);
+    onLoading?.(true);
+    try {
+      const issue = await api<JiraIssueDraft>('/jira/issue', { url: link }, 'POST', controller.signal);
+      if (!controller.signal.aborted) {
+        currentPick.current(issue);
+        setOpen(false);
+      }
+    } catch (error) {
+      if (!controller.signal.aborted) setError((error as Error).message);
+    } finally {
+      if (!controller.signal.aborted) {
+        request.current = null;
+        setLoading(false);
+        onLoading?.(false);
+      }
+    }
+  }
+
+  const blocked = disabled || loading;
+  return <div className="jira-intake">
+    <button type="button" className="secondary" aria-expanded={open} disabled={blocked} onClick={() => setOpen(!open)}>
+      {open ? 'Close Jira tickets' : 'Browse Jira tickets'}
+    </button>
+    {open && <>
+      <div className="project-actions" aria-label="Jira ticket filters">
+        <button type="button" className="secondary" aria-pressed={scope === 'assigned'} disabled={blocked}
+          onClick={() => setScope('assigned')}>Assigned to me</button>
+        <button type="button" className="secondary" aria-pressed={scope === 'recent'} disabled={blocked}
+          onClick={() => setScope('recent')}>Recently updated</button>
+      </div>
+      {listError ? <p role="status" className="muted">{listError}</p> :
+        !tickets ? <p role="status" className="muted">Loading tickets…</p> :
+          tickets.length === 0 ? <p className="muted">No tickets in this view.</p> :
+            <ul className="jira-tickets">{tickets.map(ticket => <li key={ticket.key}>
+              <a href={ticket.url} target="_blank" rel="noreferrer">{ticket.key}</a>
+              <span>{ticket.title}{ticket.status && <small>{ticket.status}</small>}</span>
+              <button type="button" className="secondary" aria-label={`Add ${ticket.key} to draft`}
+                disabled={blocked} onClick={() => void pick(ticket.url)}>Add</button>
+            </li>)}</ul>}
+      <label>Jira ticket URL<input value={url} type="text" inputMode="url" maxLength={2048} disabled={blocked}
+        placeholder="https://your-site.atlassian.net/browse/PROJ-123" onChange={event => setUrl(event.target.value)}
+        onKeyDown={event => {
+          if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
+            event.preventDefault();
+            void pick(url);
+          }
+        }} /></label>
+      <button type="button" className="secondary" disabled={blocked || !url.trim()}
+        onClick={() => void pick(url)}>{loading ? 'Loading ticket…' : 'Add ticket to draft'}</button>
+      {error && <p className="error" role="alert">{error}</p>}
+    </>}
+  </div>;
+}
+
+function JiraRunTask({ disabled, onLoading }: { disabled: boolean; onLoading: (loading: boolean) => void }) {
+  const [ticket, setTicket] = useState<JiraIssueDraft>();
+  const task = useRef<HTMLTextAreaElement>(null);
+
+  return <>
+    {ticket ? <div className="project-actions">
+      <input type="hidden" name="jiraIssueUrl" value={ticket.url} />
+      <a href={ticket.url} target="_blank" rel="noreferrer" title={ticket.title}>{ticket.key}</a>
+      <button type="button" className="text-button" disabled={disabled} onClick={() => setTicket(undefined)}>Remove Jira link</button>
+    </div> : <JiraPicker disabled={disabled} onLoading={onLoading} onPick={issue => {
+      if (!task.current) return;
+      task.current.value = appendJiraDraft(task.current.value, issue);
+      setTicket(issue);
+      task.current.focus();
+    }} />}
+    <label>Task<textarea ref={task} name="task" rows={4} maxLength={16000}
+      placeholder="Describe what the agent should do…" required autoFocus /></label>
+  </>;
 }
 
 function SmokePanel() {
@@ -1166,17 +1297,20 @@ function App() {
   const [data, setData] = useState<State>();
   const [page, setPage] = useState<Page>('overview');
   const [projectFilters, setProjectFilters] = useState(defaultFilters);
-  const [selection, setSelection] = useState<Selection>();
+  const [workspace, setWorkspace] = useState<SessionWorkspaceView>({ panels: [] });
+  const [inboxReviewId, setInboxReviewId] = useState<string>();
+  const [attachRunId, setAttachRunId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
   const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
+  const [jiraLoading, setJiraLoading] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
   const [revision, setRevision] = useState(0);
   const refreshing = useRef(false);
   const pending = useRef(false);
-  const activityBox = useRef<HTMLElement>(null);
+  const inboxReviewBox = useRef<HTMLElement>(null);
 
   async function refresh() {
     if (refreshing.current) { pending.current = true; return; }
@@ -1200,11 +1334,14 @@ function App() {
   }, []);
 
   const attention = data?.runs.filter(needsAttention) ?? [];
-  const selected = data?.runs.find(run => run.id === selection?.runId);
-  const conversationRun = selected && (selected.base === null || selected.chatCwd) ? selected : undefined;
-  const selectedNative = data?.nativeSessions?.find(session => session.id === selection?.runId);
+  const projectSessions: ProjectSession[] = [...data?.runs ?? [], ...data?.nativeSessions ?? []];
+  const sessionsById = new Map(projectSessions.map(session => [session.id, session]));
+  const visiblePanels = workspace.panels.flatMap(panel => {
+    const session = sessionsById.get(panel.sessionId);
+    return session ? [{ ...panel, session }] : [];
+  });
+  const activePanel = visiblePanels.find(panel => panel.sessionId === workspace.activeId) ?? visiblePanels[0];
   const nativeReviews = data?.nativeReviews ?? [];
-  const reviewsForChat = selectedNative ? nativeReviews.filter(review => review.sessionId === selectedNative.id) : [];
   const nativeById = new Map(data?.nativeSessions?.map(session => [session.id, session]));
   const inboxEntries: InboxEntry[] = [
     ...attention.map((run): InboxEntry => ({ kind: 'run', run })),
@@ -1215,53 +1352,65 @@ function App() {
   ];
   const entryTime = (entry: InboxEntry) => entry.kind === 'native' ? entry.review.at : entry.run.updated;
   inboxEntries.sort((left, right) => entryTime(right) - entryTime(left));
-  const selectedReview = reviewsForChat.find(review => review.id === selection?.reviewTurnId);
-  const projectSessions: ProjectSession[] = [...data?.runs ?? [], ...data?.nativeSessions ?? []];
+  const selectedReview = nativeReviews.find(review => review.id === inboxReviewId);
+  const reviewSession = selectedReview && nativeById.get(selectedReview.sessionId);
   const readyForReview = inboxEntries.find(entry => entry.kind === 'native' || entry.run.status === 'review');
+  const isSessionPage = page === 'overview' || page === 'runs' || page === 'projects';
 
   function go(next: Page) { setPage(next); setError(''); }
+  function removePanels(ids: Set<string>) {
+    setWorkspace(previous => {
+      const panels = previous.panels.filter(panel => !ids.has(panel.sessionId));
+      if (panels.length === previous.panels.length) return previous;
+      const index = previous.panels.findIndex(panel => panel.sessionId === previous.activeId);
+      const activeId = previous.activeId && ids.has(previous.activeId)
+        ? panels[Math.min(index, panels.length - 1)]?.sessionId : previous.activeId;
+      return { panels, activeId };
+    });
+  }
   function onTrash(target: TrashTarget) {
-    if ((target.kind === 'chat' && selection?.runId === target.id) ||
-        (target.kind === 'project' && (selected ?? selectedNative)?.projectId === target.id)) setSelection(undefined);
+    const ids = new Set(target.kind === 'chat' ? [target.id]
+      : projectSessions.filter(session => session.projectId === target.id).map(session => session.id));
+    removePanels(ids);
+    if (reviewSession && ids.has(reviewSession.id)) setInboxReviewId(undefined);
   }
-  function showActivity(next: Selection) {
-    setPage('overview');
-    setSelection(next);
-    if (window.matchMedia('(max-width: 790px)').matches) {
-      requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'nearest' }));
-    }
+  function openRun(run: ProjectSession, placement: Placement = 'replace', tab?: ActivityTab) {
+    if (!isSessionPage) go(!isNativeSession(run) && (run.base === null || run.chatCwd) ? 'runs' : 'overview');
+    const nextTab = !isNativeSession(run) && run.base === null ? 'activity' : tab;
+    setWorkspace(previous => {
+      const existing = previous.panels.find(panel => panel.sessionId === run.id);
+      if (existing) return {
+        panels: previous.panels.map(panel => panel === existing
+          ? { ...panel, tab: nextTab ?? panel.tab, collapsed: false } : panel),
+        activeId: run.id,
+      };
+      const panels = [...previous.panels];
+      const current = panels.findIndex(panel => panel.sessionId === previous.activeId && sessionsById.has(panel.sessionId));
+      const index = current >= 0 ? current : panels.findIndex(panel => sessionsById.has(panel.sessionId));
+      panels.splice(Math.max(0, index), index >= 0 && placement === 'replace' ? 1 : 0,
+        { sessionId: run.id, tab: nextTab ?? 'activity' });
+      return { panels, activeId: run.id };
+    });
+    requestAnimationFrame(() => document.getElementById(sessionPanelId(run.id))?.scrollIntoView({ block: 'nearest' }));
   }
-  function openRun(run: ProjectSession, tab: ActivityTab = 'activity') {
-    if (!isNativeSession(run) && (run.base === null || run.chatCwd)) {
-      go('runs');
-      setSelection({ agent: run.agent, runId: run.id, tab: run.base === null ? 'activity' : tab });
-      if (window.matchMedia('(max-width: 790px)').matches) {
-        requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'start' }));
-      }
-      return;
-    }
-    if (isNativeSession(run) && page === 'projects') {
-      setSelection({ agent: run.agent, runId: run.id, tab });
-      if (window.matchMedia('(max-width: 790px)').matches) {
-        requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'start' }));
-      }
-      return;
-    }
-    showActivity({ agent: run.agent, runId: run.id, tab });
+  function updatePanel(sessionId: string, update: (panel: SessionPanel) => SessionPanel) {
+    setWorkspace(previous => ({ ...previous, panels: previous.panels.map(panel =>
+      panel.sessionId === sessionId ? update(panel) : panel) }));
   }
   function openInboxEntry(entry: InboxEntry, review = false) {
     if (entry.kind === 'run') {
-      openRun(entry.run, review ? 'diff' : 'activity');
+      openRun(entry.run, 'replace', review ? 'diff' : undefined);
       return;
     }
     go('inbox');
-    setSelection({ agent: entry.session.agent, runId: entry.session.id, tab: 'diff', reviewTurnId: entry.review.id });
+    setInboxReviewId(entry.review.id);
     if (window.matchMedia('(max-width: 790px)').matches) {
-      requestAnimationFrame(() => activityBox.current?.scrollIntoView({ block: 'start' }));
+      requestAnimationFrame(() => inboxReviewBox.current?.scrollIntoView({ block: 'start' }));
     }
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
   function newSession(mode: 'run' | 'chat') {
+    setJiraLoading(false);
     setReferences([]);
     setChosenAgent(agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
     showDialog(mode);
@@ -1269,6 +1418,7 @@ function App() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
+    if (jiraLoading && dialog === 'run') return;
     const form = new FormData(event.currentTarget);
     setBusy(true);
     setError('');
@@ -1282,8 +1432,9 @@ function App() {
         await refresh();
         setDialog(undefined);
       } else if (dialog === 'attach') {
-        if (!conversationRun || conversationRun.base !== null) throw new Error('Open a standalone chat to attach a repository.');
-        await api<Run>('/runs/' + conversationRun.id + '/repository', { repositoryPath: form.get('path') });
+        const chat = data?.runs.find(run => run.id === attachRunId && run.base === null);
+        if (!chat) throw new Error('Open a standalone chat to attach a repository.');
+        await api<Run>('/runs/' + chat.id + '/repository', { repositoryPath: form.get('path') });
         await refresh();
         setDialog(undefined);
       } else {
@@ -1291,13 +1442,14 @@ function App() {
         setReferences(uploaded);
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? {
+            jiraIssueUrl: form.get('jiraIssueUrl') ?? undefined,
             repositoryPath: form.get('path'), workspaceMode: form.get('workspaceMode'), allowGitWrites: form.has('allowGitWrites'),
           } : {}),
           model: form.get('model') ?? undefined, task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
         });
         await refresh();
         setDialog(undefined);
-        openRun(run);
+        openRun(run, form.get('placement') === 'replace' ? 'replace' : 'above');
       }
     } catch (err) { setError((err as Error).message); }
     finally { setBusy(false); }
@@ -1326,35 +1478,73 @@ function App() {
       <div className={page === 'overview' ? 'content overview-content' : 'content subpage-content'}>
         {loadError && <p role="alert" className="error page-error">{loadError} <button onClick={() => void refresh()}>Retry</button></p>}
         {!data && !loadError && <div className="loading"><LoaderCircle className="spin" size={22} /> Connecting to your local runner…</div>}
-        {data && page === 'overview' ? <>
-            <div className="dashboard-grid">
+        {data && isSessionPage ? <>
+            {page !== 'overview' && <div className="page-heading">
+              {page === 'runs' ? <div><h1>Sessions</h1><p>Standalone chats and sessions by project.</p></div>
+                : <div><h1>Projects</h1><p>Browse agent chats by repository or working folder.</p></div>}
+              <div className="project-actions">
+                <button className="secondary" onClick={() => go('trash')}><Trash2 size={16} /> Trash</button>
+                {page === 'projects' && <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button>}
+              </div>
+            </div>}
+            <div className={page === 'overview' ? 'dashboard-grid session-layout' : 'project-review-grid session-layout'}>
               <section className="panel project-panel" aria-label="Projects">
-                <div className="panel-head"><div><FolderGit2 size={19} /><h2>Projects</h2></div>
+                {page === 'overview' && <div className="panel-head"><div><FolderGit2 size={19} /><h2>Projects</h2></div>
                   <button className="icon-button" aria-label="Add project" title="Add project" onClick={() => showDialog('project')}><Plus size={17} /></button>
-                </div>
-                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} onTrash={onTrash}
-                  selected={selected ?? selectedNative} open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} />
-              </section>
-
-              <section className="panel activity-panel" ref={activityBox} aria-label="Agent activity">
-                <div className="panel-head activity-head">
-                  <div>{selection ? <AgentIcon agent={selection.agent} small /> : <Activity size={19} />}
-                    <h2>{selection ? names[selection.agent] : 'Activity'}</h2>
-                    {selected && <StatusChip status={selected.status} label={runStatusLabel(selected)} />}
-                  </div>
-                  {selection && <button className="icon-button" aria-label="Close agent activity" onClick={() => setSelection(undefined)}><X size={19} /></button>}
-                </div>
-                {selected && selection ? <RunDetail key={selected.id} run={selected} revision={revision} tab={selection.tab} refresh={refresh}
-                  setTab={tab => setSelection({ ...selection, tab })} /> : selectedNative
-                    ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} reviews={reviewsForChat} refresh={refresh}
-                      project={data.projects.find(project => project.id === selectedNative.projectId)} expand={() => go('projects')} />
-                    : <div className="empty activity-empty">
-                    <span className="empty-icon"><Activity size={22} /></span>
-                    <strong>Select a session</strong><p>Expand a project to see its agent sessions.</p>
                 </div>}
+                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} onTrash={onTrash}
+                  selected={activePanel?.session} open={openRun} openAbove={run => openRun(run, 'above')}
+                  refresh={refresh} loading={data.nativeSessionsLoading} filters={page !== 'overview' ? projectFilters : undefined}
+                  setFilters={setProjectFilters} />
               </section>
-
-              <section className="panel inbox-panel" aria-label="Inbox">
+              <div className="session-panels" aria-label="Agent panels">
+                {visiblePanels.map(({ session, tab, collapsed = false }) => {
+                  const native = isNativeSession(session);
+                  const nativeTurn = native ? data.nativeTurns?.[session.id] : undefined;
+                  const project = data.projects.find(project => project.id === session.projectId);
+                  const active = activePanel?.sessionId === session.id;
+                  const bodyId = sessionPanelId(session.id) + '-body';
+                  return <section key={session.id} id={sessionPanelId(session.id)} className="panel activity-panel"
+                    data-active={active} data-collapsed={collapsed} aria-label={`${names[session.agent]} · ${session.title}`}>
+                    <div className="panel-head activity-head">
+                      <div><h2><button type="button" className="panel-select" title="Select this panel for the next session" aria-pressed={active}
+                        aria-label={`Select panel for ${session.title}`} onClick={() => setWorkspace(previous => ({ ...previous, activeId: session.id }))}>
+                        <AgentIcon agent={session.agent} small />{names[session.agent]}
+                      </button></h2>
+                        {native ? <WorkspaceSummary key={session.cwd} endpoint={`/native-sessions/${encodeURIComponent(session.id)}/workspace`} />
+                          : session.base !== null && <WorkspaceSummary key={session.worktree} endpoint={`/runs/${session.id}/workspace`} worktree={session.worktree} />}
+                        {collapsed && <span className="collapsed-session-title" title={session.title}>{session.title}</span>}
+                        {native ? <NativeStatusChip turn={nativeTurn} /> : <StatusChip status={session.status} label={runStatusLabel(session)} />}
+                      </div>
+                      <div>
+                        <button type="button" className="icon-button" title={collapsed ? 'Expand panel' : 'Collapse panel'}
+                          aria-label={`${collapsed ? 'Expand' : 'Collapse'} panel for ${session.title}`}
+                          aria-expanded={!collapsed} aria-controls={bodyId}
+                          onClick={() => updatePanel(session.id, panel => ({ ...panel, collapsed: !panel.collapsed }))}>
+                          {collapsed ? <ChevronRight size={19} /> : <ChevronDown size={19} />}
+                        </button>
+                        <button className="icon-button" title="Close panel" aria-label={`Close panel for ${session.title}`}
+                          onClick={() => removePanels(new Set([session.id]))}><X size={19} /></button>
+                      </div>
+                    </div>
+                    <div id={bodyId} className="session-panel-body" hidden={collapsed}>
+                      {native ? <NativeSessionDetail session={session} activeTurn={nativeTurn}
+                        reviews={nativeReviews.filter(review => review.sessionId === session.id)} refresh={refresh} project={project}
+                        expand={page === 'overview' ? () => go('projects') : undefined} />
+                        : <RunDetail run={session} revision={revision} tab={tab} refresh={refresh} repositoryName={project?.name}
+                          attach={() => { setAttachRunId(session.id); showDialog('attach'); }}
+                          setTab={tab => updatePanel(session.id, panel => ({ ...panel, tab }))} />}
+                    </div>
+                  </section>;
+                })}
+                {!visiblePanels.length && <section className="panel activity-panel session-placeholder" aria-label="Agent activity">
+                  <div className="panel-head"><div><Activity size={19} /><h2>Activity</h2></div></div>
+                  <div className="empty activity-empty"><span className="empty-icon"><Activity size={22} /></span>
+                    <strong>Select a session</strong><p>Click a session to open it, or use its plus button to open a panel above.</p>
+                  </div>
+                </section>}
+              </div>
+              {page === 'overview' && <section className="panel inbox-panel" aria-label="Inbox">
                 <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}</div>
                   {inboxEntries.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
                 </div>
@@ -1362,55 +1552,20 @@ function App() {
                 {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openInboxEntry(readyForReview, true)}>
                   <GitPullRequest size={18} /> Review diff <ChevronRight size={17} />
                 </button></div>}
-              </section>
+              </section>}
             </div>
           </> : data && page === 'inbox' ? <>
             <div className="page-heading"><div><h1>Inbox</h1><p>Answer questions, investigate failures, and review results.</p></div></div>
-            <div className={selectedReview ? 'project-review-grid' : undefined}>
+            <div className={reviewSession ? 'project-review-grid' : undefined}>
               <section className="panel project-panel" aria-label="Inbox items">
                 <div className="inbox-body"><InboxRows entries={inboxEntries} open={openInboxEntry} projects={data.projects} /></div>
               </section>
-              {selectedReview && selectedNative && <section className="panel inbox-review" ref={activityBox} aria-label="Follow-up diff">
-                <div className="panel-head"><div><AgentIcon agent={selectedNative.agent} small /><h2 title={selectedNative.title}>{selectedNative.title}</h2></div>
-                  <button className="icon-button" aria-label="Close diff review" onClick={() => setSelection(undefined)}><X size={19} /></button></div>
-                <NativeDiffPanel key={selectedReview.id} path={'/native-sessions/' + encodeURIComponent(selectedNative.id)}
+              {selectedReview && reviewSession && <section className="panel inbox-review" ref={inboxReviewBox} aria-label="Follow-up diff">
+                <div className="panel-head"><div><AgentIcon agent={reviewSession.agent} small /><h2 title={reviewSession.title}>{reviewSession.title}</h2></div>
+                  <button className="icon-button" aria-label="Close diff review" onClick={() => setInboxReviewId(undefined)}><X size={19} /></button></div>
+                <NativeDiffPanel key={selectedReview.id} path={'/native-sessions/' + encodeURIComponent(reviewSession.id)}
                   initialTurn={selectedReview.id} refresh={refresh} />
               </section>}
-            </div>
-          </> : data && page === 'runs' ? <>
-            <div className="page-heading"><div><h1>Sessions</h1><p>Standalone chats and sessions by project.</p></div>
-              <button className="secondary" onClick={() => go('trash')}><Trash2 size={16} /> Trash</button></div>
-            <div className={conversationRun ? 'project-review-grid' : undefined}>
-              <section className="panel project-panel"><ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot}
-                selected={selected ?? selectedNative} onTrash={onTrash} filters={projectFilters} setFilters={setProjectFilters}
-                open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} /></section>
-              {conversationRun && selection && <section className="panel activity-panel" ref={activityBox} aria-label={conversationRun.base === null ? 'Standalone chat' : 'Repository chat'}>
-                <div className="panel-head"><div><AgentIcon agent={conversationRun.agent} small /><h2>{names[conversationRun.agent]}</h2>
-                  <StatusChip status={conversationRun.status} label={runStatusLabel(conversationRun)} /></div>
-                  <button className="icon-button" aria-label="Close chat" onClick={() => setSelection(undefined)}><X size={19} /></button></div>
-                <RunDetail key={conversationRun.id} run={conversationRun} revision={revision} tab={selection.tab} refresh={refresh}
-                  setTab={tab => setSelection({ ...selection, tab })} attach={() => showDialog('attach')}
-                  repositoryName={data.projects.find(project => project.id === conversationRun.projectId)?.name} />
-              </section>}
-            </div>
-          </> : data && page === 'projects' ? <>
-            <div className="page-heading"><div><h1>Projects</h1><p>Browse agent chats by repository or working folder.</p></div>
-              <div className="project-actions">
-                <button className="secondary" onClick={() => go('trash')}><Trash2 size={16} /> Trash</button>
-                <button className="secondary" onClick={() => showDialog('project')}><Plus size={17} /> Add project</button>
-              </div></div>
-            <div className="project-review-grid">
-              <section className="panel project-panel" aria-label="Project chats">
-                <ProjectSessions projects={data.projects} sessions={projectSessions} workspaceRoot={data.workspaceRoot} selected={selected ?? selectedNative}
-                  open={openRun} refresh={refresh} loading={data.nativeSessionsLoading} filters={projectFilters}
-                  setFilters={setProjectFilters} onTrash={onTrash} />
-              </section>
-              <section className="panel activity-panel" ref={activityBox} aria-label="Chat history">
-                {selectedNative ? <NativeSessionDetail key={selectedNative.id} session={selectedNative} activeTurn={data.nativeTurns?.[selectedNative.id]} reviews={reviewsForChat} refresh={refresh}
-                  project={data.projects.find(project => project.id === selectedNative.projectId)} />
-                  : <div className="empty activity-empty"><span className="empty-icon"><Activity size={22} /></span>
-                    <strong>Select a chat</strong><p>Expand a project to review its sessions.</p></div>}
-              </section>
             </div>
           </> : page === 'smoke' ? <SmokePanel /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
@@ -1450,14 +1605,18 @@ function App() {
           <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
           <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
+          {!!visiblePanels.length && <label>Open in<select name="placement" defaultValue="above">
+            <option value="above">New panel above the selected panel</option>
+            <option value="replace">Replace the selected panel</option>
+          </select></label>}
           <ModelField key={chosenAgent} agent={chosenAgent} disabled={busy} />
           {dialog === 'run' && <>
             <RunRepositoryField projects={data.projects} />
             <RunWorkspaceField agent={chosenAgent} />
           </>}
-          <label>{dialog === 'chat' ? 'Message' : 'Task'}<textarea name="task" rows={4} maxLength={16000}
-            placeholder={dialog === 'chat' ? `Message ${names[chosenAgent]}…` : 'Describe what the agent should do…'} required autoFocus
-            onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
+          {dialog === 'run' ? <JiraRunTask disabled={busy} onLoading={setJiraLoading} /> :
+            <label>Message<textarea name="task" rows={4} maxLength={16000}
+              placeholder={`Message ${names[chosenAgent]}…`} required autoFocus onKeyDown={submitMessageOnEnter} /></label>}
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
@@ -1465,7 +1624,7 @@ function App() {
         </>}
         {error && <p className="error" role="alert">{error}</p>}
         <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={() => { setDialog(undefined); setError(''); }}>Cancel</button>
-          <button className="primary" type="submit" disabled={busy || ((dialog === 'run' || dialog === 'chat') &&
+          <button className="primary" type="submit" disabled={busy || (dialog === 'run' && jiraLoading) || ((dialog === 'run' || dialog === 'chat') &&
             (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
             {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : dialog === 'chat' ? <Send size={16} /> : <Plus size={17} />}
             {dialog === 'run' ? 'Start run' : dialog === 'chat' ? 'Send' : dialog === 'attach' ? 'Attach repo' : 'Add'}

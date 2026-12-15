@@ -15,6 +15,7 @@ export type Run = {
   workspaceMode?: 'local' | 'worktree';
   allowGitWrites?: boolean;
   githubPullRequest?: string;
+  jiraIssue?: JiraIssueLink;
   model?: string;
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
   sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[]; queuedModel?: string;
@@ -69,3 +70,8 @@ export type GitHubReview = {
     comments: { id: string; body: string; author: string; url: string }[];
   }[];
 };
+
+export type JiraIssueLink = { key: string; url: string };
+export type JiraIssueDraft = JiraIssueLink & { title: string; task: string };
+
+export type JiraTicketSummary = JiraIssueLink & { title: string; status?: string };
