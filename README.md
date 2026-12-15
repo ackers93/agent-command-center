@@ -123,53 +123,16 @@ project's open list. Individual sessions can also be archived from their
 activity panel. Expand **Archived** to review or restore a session, including
 its worktree and diff.
 
-## Start a run from Jira
+## Reference Jira tickets in chat
 
-Use **Browse Jira tickets** in **New run** or in an existing session's
-composer. Browse assigned or recently updated tickets, or paste a Jira Cloud
-ticket URL. **Add** fills the editable draft with the ticket link, description,
-and available acceptance criteria. Review the draft before starting the run or
-sending the follow-up. New runs keep the ticket link and can be found under
-**Projects** by ticket key.
+Paste a Jira ticket URL or key into your message, for example
+`Review the acceptance criteria for PROJ-123`. The runner tells the agent
+to look up the issue through Jira MCP.
 
-Install the [Atlassian CLI](https://developer.atlassian.com/cloud/acli/guides/install-macos/)
-and run `acli jira auth login --web` once to sign in through your browser.
-The dashboard uses the CLI's active Jira account. If acceptance criteria live
-in a custom field, specify its ID as `"acceptanceField": "customfield_12345"`
-in `.local/jira.json`. Criteria in the ticket description are included with it.
-
-To use an API token instead of CLI sign-in, create `.local/jira.json` in this checkout, or place
-`jira.json` in the directory set by `VILLAGE_DATA_DIR`:
-
-```json
-{
-  "site": "your-site.atlassian.net",
-  "email": "you@example.com"
-}
-```
-
-Store the API token in macOS Keychain. Run the following with your Jira
-hostname and Atlassian email, then enter the token when prompted:
-
-```sh
-security add-generic-password -U -s 'Agent Village Jira your-site.atlassian.net' -a 'you@example.com' -w
-```
-
-For an API token with scopes, add `cloudId` to `jira.json` with your site's
-Atlassian Cloud ID. The token and account must have Jira issue read access.
-The importer includes acceptance criteria from the description and looks for a
-custom field named **Acceptance Criteria**. If your site uses a different
-name, add its ID as `"acceptanceField": "customfield_12345"` in `jira.json`.
-
-If importing or browsing tickets gives **Not Found**, the browser may be
-serving the new build through an older runner. Stop the existing
-runner and reopen **Agent Dashboard.app**. Closing the browser leaves the runner
-running. If the error says Jira could not find the ticket, check that the
-configured Atlassian account can open that exact ticket.
-
-For terminal launches, the runner also accepts `VILLAGE_JIRA_SITE`,
-`VILLAGE_JIRA_EMAIL`, `VILLAGE_JIRA_TOKEN`, and optional
-`VILLAGE_JIRA_CLOUD_ID` environment variables.
+For dashboard runs and chats, add your Jira MCP endpoint under
+**MCP connections** and select it when starting the session. For native
+Claude or Codex chats, configure Jira MCP in the original provider so the
+resumed session can use it.
 
 ## Review a GitHub pull request
 

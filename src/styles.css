@@ -267,9 +267,6 @@ code { font-size: .82em; }
 .model-choices { display: flex; flex-wrap: wrap; gap: 4px; }
 .model-choices button { flex: 1 0 auto; border: 1px solid var(--line); border-radius: 4px 2px; background: var(--inset); padding: 3px 6px; font-size: 14px; }
 .model-choices button:hover:not(:disabled), .model-choices button[aria-pressed=true] { border-color: var(--selected-line); background: var(--selected); }
-.composer-controls { display: flex; gap: 5px; }
-.composer-controls textarea { flex: 1; min-width: 0; min-height: 36px; max-height: 110px; padding: 6px 7px; margin: 0; resize: vertical; }
-.composer-controls button { flex: 0 0 auto; }
 .reference-picker { min-width: 0; }
 .image-picker-label { position: relative; display: inline-flex; align-items: center; gap: 5px; cursor: pointer; }
 .image-picker-label:focus-within { outline: 2px solid var(--focus); outline-offset: 2px; }
@@ -634,10 +631,28 @@ legend { margin-bottom: 5px; }
 .github-comment { width: 100%; padding-top: 6px; border-top: 1px solid var(--line); }
 .github-comment p { white-space: pre-wrap; }
 
-.jira-intake { display: grid; gap: 8px; justify-items: start; }
-.jira-intake label { width: 100%; }
 
-.jira-tickets { width: 100%; max-height: 220px; overflow: auto; list-style: none; padding: 0; margin: 0; }
-.jira-tickets li { display: grid; grid-template-columns: auto minmax(0, 1fr) auto; align-items: center; gap: 8px; padding: 6px 2px; border-bottom: 1px solid var(--line); }
-.jira-tickets small { display: block; color: var(--muted); }
-.jira-intake button[aria-pressed=true] { background: var(--selected); border-color: var(--selected-line); }
+
+.message-box { min-width: 0; padding: 4px 6px 6px; border: 1px solid var(--line); border-radius: 9px 3px; background: var(--inset); }
+.message-box:focus-within { border-color: var(--selected-line); }
+.message-box textarea {
+  field-sizing: content;
+  min-height: 29px;
+  max-height: 110px;
+  margin: 0;
+  padding: 4px 3px;
+  border: 0;
+  background: transparent;
+  resize: none;
+}
+.message-box textarea:focus-visible { outline: none; }
+.message-toolbar, .message-actions, .message-session-actions { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.message-actions { margin-left: auto; justify-content: flex-end; min-width: 0; }
+.message-toolbar .icon-button { border-color: transparent; background: transparent; }
+.message-toolbar .icon-button:hover:not(:disabled) { background: var(--selected); }
+.message-send { width: 30px; min-height: 30px; padding: 0; border-radius: 6px 2px; }
+.compact-model { display: flex; align-items: center; flex-wrap: wrap; gap: 4px; }
+.compact-model select, .compact-model input:not([type=hidden]) { width: auto; max-width: 100%; margin: 0; padding: 3px 5px; font-size: 14px; }
+.compact-model input:not([type=hidden]) { width: 125px; }
+.compact-references { display: contents; }
+.compact-references > :not(label) { order: 1; width: 100%; }

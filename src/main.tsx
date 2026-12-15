@@ -2,12 +2,12 @@ import { StrictMode, useCallback, useEffect, useId, useRef, useState } from 'rea
 import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
-  Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, Check, ChevronDown, ChevronRight, Clock,
+  Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, Clock,
   Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
   Send, Square, SquarePlus, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, JiraTicketSummary, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, GitHubReview, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -67,11 +67,7 @@ async function api<T>(path: string, body?: unknown, method?: string, signal?: Ab
     body: body === undefined ? undefined : JSON.stringify(body),
   });
   if (!response.ok) {
-    const value = await response.json().catch(() => ({})) as { error?: string; message?: string };
-    if (path.startsWith('/jira/issue') && response.status === 404 &&
-        (value.error === 'Not Found' || value.message?.startsWith('Route POST:/api/jira/issue not found'))) {
-      throw new Error('The running dashboard server does not have Jira import yet. Stop the existing runner and reopen Agent Dashboard.');
-    }
+    const value = await response.json().catch(() => ({})) as { error?: string };
     throw new Error(value.error ?? 'Could not reach the local runner.');
   }
   return response.json() as Promise<T>;
@@ -652,25 +648,34 @@ const modelPresets = {
   ],
 };
 
-function ModelField({ agent, model, disabled }: { agent: Agent; model?: string; disabled?: boolean }) {
+function ModelField({ agent, model, disabled, compact }: { agent: Agent; model?: string; disabled?: boolean; compact?: boolean }) {
   if (!supportsModelSelection(agent)) return null;
-  return <ModelButtons presets={modelPresets[agent]} model={model} disabled={disabled} />;
+  return <ModelButtons presets={modelPresets[agent]} model={model} disabled={disabled} compact={compact} />;
 }
 
-function ModelButtons({ presets, model, disabled }: {
-  presets: { label: string; id: string }[]; model?: string; disabled?: boolean;
+function ModelButtons({ presets, model, disabled, compact }: {
+  presets: { label: string; id: string }[]; model?: string; disabled?: boolean; compact?: boolean;
 }) {
   const [selected, setSelected] = useState(() => model ? presets.find(preset => preset.id === model)?.id ?? null : undefined);
   const [customModel, setCustomModel] = useState(() => selected === null ? model ?? '' : '');
 
-  return <fieldset disabled={disabled}>
-    <legend>Model</legend>
-    <div className="model-choices">
-      <button type="button" aria-pressed={selected === undefined || selected === ''} onClick={() => setSelected('')}>Default</button>
-      {presets.map(({ id, label }) => <button key={id} type="button" aria-pressed={selected === id}
-        onClick={() => setSelected(id)}>{label}</button>)}
-      <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
-    </div>
+  return <fieldset disabled={disabled} className={compact ? 'compact-model' : undefined}>
+    {compact ? <select aria-label="Model" value={selected === null ? 'custom' : selected ?? ''} onChange={event => {
+      const value = event.target.value;
+      setSelected(value === 'custom' ? null : value);
+    }}>
+      <option value="">Default model</option>
+      {presets.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
+      <option value="custom">Custom model</option>
+    </select> : <>
+      <legend>Model</legend>
+      <div className="model-choices">
+        <button type="button" aria-pressed={selected === undefined || selected === ''} onClick={() => setSelected('')}>Default</button>
+        {presets.map(({ id, label }) => <button key={id} type="button" aria-pressed={selected === id}
+          onClick={() => setSelected(id)}>{label}</button>)}
+        <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
+      </div>
+    </>}
     {selected === null
       ? <input name="model" aria-label="Custom model ID" placeholder="Enter model ID" maxLength={256} required pattern={String.raw`\s*\S+\s*`}
         value={customModel} onChange={event => setCustomModel(event.currentTarget.value)}
@@ -725,7 +730,6 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   const [draft, setDraft] = useState('');
   const [references, setReferences] = useState<Reference[]>([]);
   const [sending, setSending] = useState(false);
-  const [jiraLoading, setJiraLoading] = useState(false);
   const [stopping, setStopping] = useState(false);
   const [followupError, setFollowupError] = useState('');
   const [accepted, setAccepted] = useState<{ turn: NativeTurn; previousId?: string }>();
@@ -900,16 +904,20 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
       </details>}
     </div>}
     {!session.archivedAt && <form className="composer native-composer" onSubmit={send}>
-      <ModelField agent={session.agent} disabled={running || sending} />
-      <JiraPicker disabled={running || sending} onLoading={setJiraLoading} onPick={issue => setDraft(appendJiraDraft(draft, issue))} />
-      <div className="composer-controls">
-        <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={2}
+      <div className="message-box">
+        <textarea aria-label="Follow-up message" placeholder={`Follow up with ${label}…`} rows={1}
           maxLength={16_000} value={draft} onChange={event => setDraft(event.target.value)} onKeyDown={submitMessageOnEnter} />
-        {running ? <button type="button" className="secondary stop-button" disabled={stopping} onClick={() => void stop()}>
-          <Square size={15} /> {stopping ? 'Stopping…' : 'Stop'}</button>
-          : <button type="submit" className="primary" disabled={sending || jiraLoading || !draft.trim()}><Send size={15} /> Send</button>}
+        <div className="message-toolbar">
+          {session.agent === 'codex' && <ReferencePicker compact value={references} change={setReferences} disabled={running || sending} />}
+          <div className="message-actions">
+            <ModelField compact agent={session.agent} disabled={running || sending} />
+            {running ? <button type="button" className="icon-button stop-button" disabled={stopping} onClick={() => void stop()}
+              aria-label={stopping ? 'Stopping follow-up' : 'Stop follow-up'} title="Stop follow-up"><Square size={14} /></button>
+              : <button type="submit" className="primary message-send" disabled={sending || !draft.trim()}
+                aria-label="Send follow-up" title="Send follow-up"><ArrowUp size={17} /></button>}
+          </div>
+        </div>
       </div>
-      {session.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={running || sending} />}
       {(sending || running || turn?.status === 'stopped') && <p className="muted" role="status">
         {stopping ? 'Stopping the follow-up…' : running ? preview?.activity || `${label} is working…` : sending ? 'Sending…' : 'Follow-up stopped.'}</p>}
       {(followupError || (!sending && turn?.error)) && <p className="error" role="alert">{followupError || turn?.error}</p>}
@@ -935,7 +943,6 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   const [followup, setFollowup] = useState(run.queued ?? '');
   const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
-  const [jiraLoading, setJiraLoading] = useState(false);
   const [error, setError] = useState('');
   const [diffError, setDiffError] = useState('');
   const [renaming, setRenaming] = useState(false);
@@ -1079,148 +1086,39 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
       </div> : <form className="composer" onSubmit={event => {
         event.preventDefault();
-        if (!jiraLoading && followup.trim()) void act('follow-up', { prompt: followup, model: new FormData(event.currentTarget).get('model') ?? undefined });
+        if (!busy && followup.trim()) void act('follow-up', { prompt: followup, model: new FormData(event.currentTarget).get('model') ?? undefined });
       }}>
-        <ModelField agent={run.agent} model={run.queuedModel ?? run.model} disabled={busy} />
-        <JiraPicker disabled={busy} onLoading={setJiraLoading} onPick={issue => {
-          setFollowup(appendJiraDraft(followup, issue));
-          composer.current?.focus();
-        }} />
         {run.queued && <p className="queued"><Clock size={14} /> Follow-up queued · {run.queued}</p>}
-        <label className="sr-only" htmlFor={followupId}>Send a follow-up</label>
-        <div className="composer-controls">
+        <div className="message-box">
+          <label className="sr-only" htmlFor={followupId}>Send a follow-up</label>
           <textarea id={followupId} ref={composer} value={followup} onChange={event => setFollowup(event.target.value)} rows={1} maxLength={16000}
             placeholder={conversational ? `Message ${names[run.agent]}…` : run.status === 'running' ? 'Send a follow-up…' : 'Continue this run…'}
             onKeyDown={submitMessageOnEnter} />
-          <button type="submit" className="primary" disabled={busy || jiraLoading || !followup.trim()} aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><Send size={16} /> Send</button>
-          {run.status === 'running' && <button type="button" className="secondary stop-button" disabled={busy} onClick={() => void act('stop')} aria-label="Stop run"><Square size={13} /> Stop</button>}
+          <div className="message-toolbar">
+            {run.agent === 'codex' && <ReferencePicker compact value={references} change={setReferences} disabled={busy} />}
+            {run.status !== 'running' && <div className="message-session-actions">
+              {needsAttention(run) && <button type="button" className="icon-button" title="Mark reviewed" aria-label="Mark reviewed"
+                disabled={busy} onClick={() => void act('review')}><Check size={15} /></button>}
+              <button type="button" className="icon-button" title="Archive session" aria-label="Archive session"
+                disabled={busy} onClick={() => void act('', { archived: true }, 'PATCH')}><Archive size={15} /></button>
+            </div>}
+            <div className="message-actions">
+              <ModelField compact agent={run.agent} model={run.queuedModel ?? run.model} disabled={busy} />
+              {run.status === 'running' && <button type="button" className="icon-button stop-button" disabled={busy}
+                onClick={() => void act('stop')} aria-label="Stop run" title="Stop run"><Square size={13} /></button>}
+              <button type="submit" className="primary message-send" disabled={busy || !followup.trim()}
+                aria-label={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}
+                title={run.status === 'running' ? 'Queue follow-up' : 'Send follow-up'}><ArrowUp size={17} /></button>
+            </div>
+          </div>
         </div>
-        {run.agent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
         {run.status === 'running' && run.sessionId && followup.trim() && !references.length && <button type="button" className="text-button composer-extra"
           disabled={busy} onClick={event => {
             const form = event.currentTarget.form;
             if (form?.reportValidity()) void act('redirect', { prompt: followup, model: new FormData(form).get('model') ?? undefined });
           }}>Interrupt and steer</button>}
-        {run.status !== 'running' && <div className="session-actions">
-          {needsAttention(run) && <button type="button" className="text-button"
-            disabled={busy} onClick={() => void act('review')}><Check size={16} /> Mark reviewed</button>}
-          <button type="button" className="text-button" disabled={busy} onClick={() => void act('', { archived: true }, 'PATCH')}>
-            <Archive size={16} /> Archive session
-          </button>
-        </div>}
       </form>}
   </div>;
-}
-
-function appendJiraDraft(draft: string, ticket: JiraIssueDraft) {
-  const next = draft.trim() ? `${draft}\n\n${ticket.task}` : ticket.task;
-  if (next.length > 16000) throw new Error('The combined draft is too long. Shorten it before adding the ticket.');
-  return next;
-}
-
-function JiraPicker({ disabled, onPick, onLoading }: {
-  disabled: boolean; onPick: (ticket: JiraIssueDraft) => void; onLoading?: (loading: boolean) => void;
-}) {
-  const [open, setOpen] = useState(false);
-  const [scope, setScope] = useState<'assigned' | 'recent'>('assigned');
-  const [tickets, setTickets] = useState<JiraTicketSummary[]>();
-  const [url, setUrl] = useState('');
-  const [error, setError] = useState('');
-  const [listError, setListError] = useState('');
-  const [loading, setLoading] = useState(false);
-  const request = useRef<AbortController>(null);
-  const currentPick = useRef(onPick);
-  useEffect(() => { currentPick.current = onPick; }, [onPick]);
-  useEffect(() => () => request.current?.abort(), []);
-  useEffect(() => {
-    if (!open) return;
-    const controller = new AbortController();
-    setTickets(undefined);
-    setListError('');
-    api<JiraTicketSummary[]>('/jira/issues?scope=' + scope, undefined, 'GET', controller.signal)
-      .then(items => { if (!controller.signal.aborted) setTickets(items); })
-      .catch(error => { if (!controller.signal.aborted) setListError(error.message); });
-    return () => controller.abort();
-  }, [open, scope]);
-
-  async function pick(link: string) {
-    if (request.current || disabled || !link.trim()) return;
-    const controller = new AbortController();
-    request.current = controller;
-    setError('');
-    setLoading(true);
-    onLoading?.(true);
-    try {
-      const issue = await api<JiraIssueDraft>('/jira/issue', { url: link }, 'POST', controller.signal);
-      if (!controller.signal.aborted) {
-        currentPick.current(issue);
-        setOpen(false);
-      }
-    } catch (error) {
-      if (!controller.signal.aborted) setError((error as Error).message);
-    } finally {
-      if (!controller.signal.aborted) {
-        request.current = null;
-        setLoading(false);
-        onLoading?.(false);
-      }
-    }
-  }
-
-  const blocked = disabled || loading;
-  return <div className="jira-intake">
-    <button type="button" className="secondary" aria-expanded={open} disabled={blocked} onClick={() => setOpen(!open)}>
-      {open ? 'Close Jira tickets' : 'Browse Jira tickets'}
-    </button>
-    {open && <>
-      <div className="project-actions" aria-label="Jira ticket filters">
-        <button type="button" className="secondary" aria-pressed={scope === 'assigned'} disabled={blocked}
-          onClick={() => setScope('assigned')}>Assigned to me</button>
-        <button type="button" className="secondary" aria-pressed={scope === 'recent'} disabled={blocked}
-          onClick={() => setScope('recent')}>Recently updated</button>
-      </div>
-      {listError ? <p role="status" className="muted">{listError}</p> :
-        !tickets ? <p role="status" className="muted">Loading tickets…</p> :
-          tickets.length === 0 ? <p className="muted">No tickets in this view.</p> :
-            <ul className="jira-tickets">{tickets.map(ticket => <li key={ticket.key}>
-              <a href={ticket.url} target="_blank" rel="noreferrer">{ticket.key}</a>
-              <span>{ticket.title}{ticket.status && <small>{ticket.status}</small>}</span>
-              <button type="button" className="secondary" aria-label={`Add ${ticket.key} to draft`}
-                disabled={blocked} onClick={() => void pick(ticket.url)}>Add</button>
-            </li>)}</ul>}
-      <label>Jira ticket URL<input value={url} type="text" inputMode="url" maxLength={2048} disabled={blocked}
-        placeholder="https://your-site.atlassian.net/browse/PROJ-123" onChange={event => setUrl(event.target.value)}
-        onKeyDown={event => {
-          if (event.key === 'Enter' && !event.nativeEvent.isComposing) {
-            event.preventDefault();
-            void pick(url);
-          }
-        }} /></label>
-      <button type="button" className="secondary" disabled={blocked || !url.trim()}
-        onClick={() => void pick(url)}>{loading ? 'Loading ticket…' : 'Add ticket to draft'}</button>
-      {error && <p className="error" role="alert">{error}</p>}
-    </>}
-  </div>;
-}
-
-function JiraRunTask({ disabled, onLoading }: { disabled: boolean; onLoading: (loading: boolean) => void }) {
-  const [ticket, setTicket] = useState<JiraIssueDraft>();
-  const task = useRef<HTMLTextAreaElement>(null);
-
-  return <>
-    {ticket ? <div className="project-actions">
-      <input type="hidden" name="jiraIssueUrl" value={ticket.url} />
-      <a href={ticket.url} target="_blank" rel="noreferrer" title={ticket.title}>{ticket.key}</a>
-      <button type="button" className="text-button" disabled={disabled} onClick={() => setTicket(undefined)}>Remove Jira link</button>
-    </div> : <JiraPicker disabled={disabled} onLoading={onLoading} onPick={issue => {
-      if (!task.current) return;
-      task.current.value = appendJiraDraft(task.current.value, issue);
-      setTicket(issue);
-      task.current.focus();
-    }} />}
-    <label>Task<textarea ref={task} name="task" rows={4} maxLength={16000}
-      placeholder="Describe what the agent should do…" required autoFocus /></label>
-  </>;
 }
 
 function SmokePanel() {
@@ -1304,7 +1202,6 @@ function App() {
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
   const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
-  const [jiraLoading, setJiraLoading] = useState(false);
   const [error, setError] = useState('');
   const [loadError, setLoadError] = useState('');
   const [revision, setRevision] = useState(0);
@@ -1410,7 +1307,6 @@ function App() {
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
   function newSession(mode: 'run' | 'chat') {
-    setJiraLoading(false);
     setReferences([]);
     setChosenAgent(agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
     showDialog(mode);
@@ -1418,7 +1314,6 @@ function App() {
 
   async function submit(event: FormEvent<HTMLFormElement>) {
     event.preventDefault();
-    if (jiraLoading && dialog === 'run') return;
     const form = new FormData(event.currentTarget);
     setBusy(true);
     setError('');
@@ -1442,7 +1337,6 @@ function App() {
         setReferences(uploaded);
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? {
-            jiraIssueUrl: form.get('jiraIssueUrl') ?? undefined,
             repositoryPath: form.get('path'), workspaceMode: form.get('workspaceMode'), allowGitWrites: form.has('allowGitWrites'),
           } : {}),
           model: form.get('model') ?? undefined, task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
@@ -1614,9 +1508,9 @@ function App() {
             <RunRepositoryField projects={data.projects} />
             <RunWorkspaceField agent={chosenAgent} />
           </>}
-          {dialog === 'run' ? <JiraRunTask disabled={busy} onLoading={setJiraLoading} /> :
-            <label>Message<textarea name="task" rows={4} maxLength={16000}
-              placeholder={`Message ${names[chosenAgent]}…`} required autoFocus onKeyDown={submitMessageOnEnter} /></label>}
+          <label>{dialog === 'run' ? 'Task' : 'Message'}<textarea name="task" rows={4} maxLength={16000}
+            placeholder={dialog === 'run' ? 'Describe what the agent should do…' : `Message ${names[chosenAgent]}…`}
+            required autoFocus onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
@@ -1624,7 +1518,7 @@ function App() {
         </>}
         {error && <p className="error" role="alert">{error}</p>}
         <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={() => { setDialog(undefined); setError(''); }}>Cancel</button>
-          <button className="primary" type="submit" disabled={busy || (dialog === 'run' && jiraLoading) || ((dialog === 'run' || dialog === 'chat') &&
+          <button className="primary" type="submit" disabled={busy || ((dialog === 'run' || dialog === 'chat') &&
             (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
             {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : dialog === 'chat' ? <Send size={16} /> : <Plus size={17} />}
             {dialog === 'run' ? 'Start run' : dialog === 'chat' ? 'Send' : dialog === 'attach' ? 'Attach repo' : 'Add'}

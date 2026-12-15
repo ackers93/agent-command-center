@@ -24,8 +24,8 @@ export async function uploadReferences(references: Reference[]) {
   return uploaded;
 }
 
-export function ReferencePicker({ value, change, disabled }: {
-  value: Reference[]; change: (references: Reference[]) => void; disabled?: boolean;
+export function ReferencePicker({ value, change, disabled, compact }: {
+  value: Reference[]; change: (references: Reference[]) => void; disabled?: boolean; compact?: boolean;
 }) {
   const input = useId();
   const [error, setError] = useState('');
@@ -45,9 +45,10 @@ export function ReferencePicker({ value, change, disabled }: {
     setError(rejected.join(' '));
     change(next);
   }
-  return <div className="reference-picker">
-    <label htmlFor={input} className="text-button image-picker-label">
-      <ImagePlus size={16} /> Attach reference images
+  return <div className={compact ? 'reference-picker compact-references' : 'reference-picker'}>
+    <label htmlFor={input} className={compact ? 'icon-button image-picker-label' : 'text-button image-picker-label'}
+      title={compact ? 'Attach reference images' : undefined}>
+      <ImagePlus size={16} aria-hidden="true" /><span className={compact ? 'sr-only' : undefined}>Attach reference images</span>
       <input className="sr-only" id={input} type="file" multiple accept={acceptedFormats.join(',')}
         disabled={disabled || value.length >= maxReferences} onChange={event => { choose(event.target.files); event.target.value = ''; }} />
     </label>

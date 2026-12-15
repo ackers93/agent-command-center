@@ -153,6 +153,7 @@ if (name === 'codex' && args[0] === 'app-server') {
     }
     if (message.method !== 'session/prompt') return;
     const request = message.params.prompt[0].text;
+    if (request.includes('PROJ-123') && !request.includes('use the configured Jira MCP tools')) throw new Error('Missing Jira MCP instructions');
     const prompt = request.split('\\n\\nIf you')[0];
     const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished gemini';
     fs.writeFileSync(joinPath(attachedRepo(request), 'gemini.txt'), text + '\\n');
@@ -198,6 +199,7 @@ if (name === 'codex' && args[0] === 'app-server') {
 const prompt = args.at(-1).split('\\n\\nIf you')[0];
 const config = args.join(' ');
 if (!config.includes('https://example.com/mcp')) throw new Error('MCP config was not passed');
+if (prompt.includes('PROJ-123') && !args.at(-1).includes('use the configured Jira MCP tools')) throw new Error('Missing Jira MCP instructions');
 if (prompt.startsWith('Local Git ')) {
   if (!fs.statSync('.git').isDirectory() || !fs.existsSync('local-only.txt')) throw new Error('Wrong local checkout');
   if (!args.includes('default_permissions="dashboard-local-git"') ||
@@ -584,12 +586,13 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
       await assert.rejects(execute('git', ['-C', chat.worktree, 'rev-parse', '--show-toplevel']));
       const first = await waitStatus(chat.id, 'reviewed');
       assert.ok(first.sessionId);
-      await request('/runs/' + chat.id + '/follow-up', { prompt: 'Follow-up without a repo' });
+      const jiraPrompt = 'Follow-up about https://example.atlassian.net/browse/PROJ-123';
+      await request('/runs/' + chat.id + '/follow-up', { prompt: jiraPrompt });
       const second = await waitStatus(chat.id, 'reviewed');
       assert.equal(second.sessionId, first.sessionId);
       const events = await request<Log[]>('/runs/' + chat.id + '/logs');
       assert.deepEqual(events.filter(event => event.kind === 'user').map(event => event.text), [
-        'Start a standalone conversation', 'Follow-up without a repo',
+        'Start a standalone conversation', jiraPrompt,
       ]);
       assert.ok(events.filter(event => event.kind === 'agent').length >= 2);
       assert.equal((await fetch(origin + '/api/runs/' + chat.id + '/diff')).status, 409);

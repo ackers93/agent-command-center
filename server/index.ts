@@ -249,6 +249,12 @@ async function readDiff(run: Run): Promise<Diff> {
   return { status: summary.stdout, patch: patch.slice(0, limit), truncated: truncated || patch.length > limit };
 }
 
+function jiraReferenceHint(prompt: string) {
+  const hasJiraLink = /https:\/\/[a-z\d-]+\.atlassian\.net\//i.test(prompt);
+  if (!hasJiraLink && !/\b[A-Z][A-Z\d_]+-\d+\b/.test(prompt)) return '';
+  return '\n\nFor any Jira ticket referenced in this message, use the configured Jira MCP tools to read the issue. If you cannot access it through Jira MCP, say so.';
+}
+
 async function runTurn(run: Run, prompt: string, references: string[] = []) {
   preparing.add(run.id);
   run.status = 'running';
@@ -265,7 +271,8 @@ async function runTurn(run: Run, prompt: string, references: string[] = []) {
       ? '\n\nThe repository attached to this chat is checked out at ' + JSON.stringify(run.worktree) +
         '. Use that directory for repository commands and make repository edits in that worktree.'
       : '';
-    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.' + titleHint + attachedRepo;
+    const request = prompt + '\n\nIf you cannot continue without me, end your reply with NEEDS_INPUT: followed by the question.' +
+      titleHint + attachedRepo + jiraReferenceHint(prompt);
     const referencePaths = await resolveImages(run.agent, references);
     const previousImages = new Set(run.agent === 'codex' ? await generatedFiles(run.sessionId) : []);
     const { args, env } = invocation(run, request, referencePaths);
@@ -848,6 +855,7 @@ app.get('/api/native-sessions/:id/live', async (req, reply) => {
 app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
   const { id } = nativeId.parse(req.params);
   const { prompt, references, model } = z.object({ prompt: promptSchema, references: referenceSchema, model: modelSchema }).parse(req.body);
+  const request = prompt + jiraReferenceHint(prompt);
   const session = getNativeSession(id);
   if (session.archivedAt) throw new AppError(409, 'Restore this chat in its original agent before continuing.');
   if (!idSchema.safeParse(session.sessionId).success) throw new AppError(409, 'This chat has no supported native session ID.');
@@ -927,7 +935,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     if (session.agent === 'codex') {
       const cancel = new AbortController();
       attach(undefined, () => cancel.abort());
-      void streamCodexTurn(session, executable, prompt, output, cancel.signal,
+      void streamCodexTurn(session, executable, request, output, cancel.signal,
         child => { if (active) active.child = child; }, referencePaths, model)
         .then(() => finish(false), error => {
           inspect(error instanceof Error ? error.message : undefined);
@@ -961,7 +969,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       child.on('error', () => { failed = true; });
       child.stdin.on('error', () => { failed = true; });
       child.once('close', (code, signal) => void finish(failed || code !== 0 || !!signal || !resumed));
-      child.stdin.end(prompt);
+      child.stdin.end(request);
     }
     return reply.code(202).send(turn);
   } finally {
