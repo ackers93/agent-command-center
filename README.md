@@ -170,6 +170,29 @@ continue the session. An active run queues the follow-up.
 Install a recent `gh` version and sign in with `gh auth login` if setup is
 needed. The account needs access to the linked repository.
 
+## Compare Claude and Codex
+
+Choose **New run → Compare Claude + Codex**, or open **Comparisons → New
+comparison**. Pick a repository, enter one prompt, and optionally choose a
+model for each agent and shared MCP connections. Both agents start from the
+same commit in separate worktrees. Open either run to follow its activity or
+send a follow-up. The comparison shows each worktree’s changes from the
+starting commit.
+
+Once both agents have finished their turns, enter a program and its arguments
+to run the same smoke check in both worktrees. For example, enter `npm` as the
+program and `test` as an argument. Enter one argument per line. Commands run
+in sequence with a 60-second limit per checkout. The comparison saves the last
+pass or fail result, duration, and output for each side. Install any project
+dependencies needed by the check in each worktree.
+
+Choose **Apply to branch** on either side to preview that run’s changes in a
+checked-out branch of the same repository. The preview lists overlapping
+staged, unstaged, or untracked files and any patch conflicts Git finds. If the
+check passes, **Apply and stage** stages the reviewed patch in the selected
+checkout for you to commit. Unrelated local changes stay in place. If the
+source patch or target commit changes, refresh the preview before applying.
+
 ## MCP
 
 Add a Streamable HTTP endpoint under **MCP connections** and select it when

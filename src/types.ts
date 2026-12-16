@@ -21,6 +21,29 @@ export type Run = {
   archivedAt?: number; nativeTitleRevision?: string; titleSource?: 'agent' | 'native' | 'manual';
   sessionId: string | null; mcps: Mcp[]; queued: string | null; queuedImages?: string[]; queuedModel?: string;
 };
+export const comparisonAgents = ['claude', 'codex'] as const;
+export type ComparisonAgent = typeof comparisonAgents[number];
+export type Comparison = {
+  id: string; projectId: string; task: string; base: string; created: number;
+  runs: Record<ComparisonAgent, string>;
+};
+export type CommandSmokeResult = {
+  passed: boolean; detail: string; durationMs: number; output: string; truncated: boolean;
+};
+export type ComparisonSmoke = {
+  program: string; args: string[]; at: number;
+  results: Record<ComparisonAgent, CommandSmokeResult>;
+};
+export type BranchCheckout = { path: string; branch: string };
+export type BranchApplyPreview = {
+  target: BranchCheckout;
+  head: string;
+  patch: string;
+  files: string[];
+  overlaps: string[];
+  conflicts: string[];
+  token?: string;
+};
 export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system' | 'image' | 'reference'; text: string; at: number };
 export type NativeSession = {
   id: string; projectId: string; agent: Agent; sessionId: string; geminiBackend?: 'antigravity'; resumeExecutable?: string;
@@ -43,6 +66,7 @@ export type TrashItem = { kind: 'project' | 'chat'; id: string; title: string; d
 
 export type State = {
   projects: Project[]; mcps: Mcp[]; runs: Run[]; nativeSessions: NativeSession[]; nativeSessionsLoading?: boolean;
+  comparisons: (Comparison & { checking: boolean })[];
   workspaceRoot: string;
   nativeTurns?: Record<string, NativeTurn>;
   nativeReviews: NativeReview[];

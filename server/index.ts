@@ -6,12 +6,13 @@ import { constants, existsSync } from 'node:fs';
 import { mkdir, mkdtemp, open, readFile, realpath, rm, rmdir, stat, writeFile } from 'node:fs/promises';
 import type { ServerResponse } from 'node:http';
 import { homedir, tmpdir } from 'node:os';
-import { basename, dirname, isAbsolute, join, resolve } from 'node:path';
+import { basename, dirname, isAbsolute, join, relative, resolve } from 'node:path';
 import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { agents, canBulkArchive, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type SessionWorkspace, type State, type TrashItem } from '../src/types.ts';
+import { comparisonAgents, type CommandSmokeResult, type Comparison, type ComparisonSmoke } from '../src/types.ts';
 import { antigravityModels, blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, signedInEnv, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
@@ -24,6 +25,7 @@ import { importJiraIssue, jiraIssueLink, JiraIntakeError, listAssignedJiraIssues
 import { githubPullRequest, GitHubReviewError, loadGitHubPullStatus, loadGitHubReview } from './github-review.ts';
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
+import { ApplyRunError, branchCheckouts, reviewRunPatch } from './apply-run.ts';
 import { chatImageStore, generatedFiles, maxUploadBytes } from './chat-images.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -42,6 +44,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS projects (id TEXT PRIMARY KEY, path TEXT NOT NULL UNIQUE, name TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS mcps (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, tokenEnv TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
+  CREATE TABLE IF NOT EXISTS comparisons (id TEXT PRIMARY KEY, value TEXT NOT NULL, smoke TEXT);
   CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY, run TEXT REFERENCES runs(id), kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL
   );
@@ -95,6 +98,13 @@ type ActiveTurn = { child?: ChildProcess; interruption: 'stop' | 'redirect' | nu
 const processes = new Map<string, ActiveTurn>();
 const preparing = new Set<string>();
 const startingProjects = new Map<string, string>();
+const checkingComparisons = new Set<string>();
+const checkingRuns = new Set<string>();
+const applyingRuns = new Set<string>();
+const applyingTargets = new Set<string>();
+const nativeTurnFolders = new Map<string, string>();
+const smokeProcesses = new Set<ChildProcess>();
+let shuttingDown = false;
 const nativeTurns = new Map<string, NativeTurn>();
 const liveTurns = new Map<string, NativeLiveTurn>();
 let providers = {} as State['providers'];
@@ -124,6 +134,17 @@ function visibleRun(id: string) {
   const project = listProjects().find(project => project.id === run.projectId);
   if (isTrashed('chat', id) || (project && isTrashed('project', project.path))) throw new AppError(404, 'Run not found.');
   return run;
+}
+
+function getComparison(id: string) {
+  const row = db.prepare('SELECT value, smoke FROM comparisons WHERE id=?').get(id) as { value: string; smoke: string | null } | undefined;
+  if (!row) throw new AppError(404, 'Comparison not found.');
+  const comparison = JSON.parse(row.value) as Comparison;
+  const project = listProjects().find(project => project.id === comparison.projectId);
+  if (!project || isTrashed('project', project.path) || Object.values(comparison.runs).every(id => isTrashed('chat', id))) {
+    throw new AppError(404, 'Comparison not found.');
+  }
+  return { comparison, smoke: row.smoke ? JSON.parse(row.smoke) as ComparisonSmoke : null };
 }
 const titleInterval = 2500;
 let lastTitleCheck = 0;
@@ -188,6 +209,39 @@ function terminate(child: ChildProcess | undefined, signal: NodeJS.Signals) {
   catch (error) {
     if ((error as NodeJS.ErrnoException).code !== 'ESRCH') child.kill(signal);
   }
+}
+
+function runSmokeCommand(cwd: string, program: string, args: string[]): Promise<CommandSmokeResult> {
+  const env = { ...providerEnv };
+  for (const { tokenEnv } of listMcps()) if (tokenEnv) delete env[tokenEnv];
+  const child = spawn(program, args, { cwd, env, stdio: ['ignore', 'pipe', 'pipe'], detached: true });
+  smokeProcesses.add(child);
+  const started = Date.now();
+  const limit = 24_000;
+  let output = '';
+  let truncated = false;
+  let failure = '';
+  const collect = (chunk: string) => {
+    truncated ||= output.length + chunk.length > limit;
+    output = (output + chunk).slice(-limit);
+  };
+  child.stdout.setEncoding('utf8').on('data', collect);
+  child.stderr.setEncoding('utf8').on('data', collect);
+  const timeout = setTimeout(() => {
+    failure = 'Command timed out after 60 seconds.';
+    terminate(child, 'SIGKILL');
+    child.stdout.destroy();
+    child.stderr.destroy();
+  }, 60_000);
+  child.on('error', error => { failure = error.message; });
+  return new Promise(resolve => child.once('close', (code, signal) => {
+    clearTimeout(timeout);
+    smokeProcesses.delete(child);
+    const passed = !failure && code === 0;
+    const detail = failure || (passed ? 'Command completed successfully.' :
+      signal ? `Command ended with ${signal}.` : `Command exited with status ${code}.`);
+    resolve({ passed, detail, output, truncated, durationMs: Date.now() - started });
+  }));
 }
 
 for (const run of listRuns()) {
@@ -414,6 +468,7 @@ app.addHook('onRequest', async (req, reply) => {
 });
 app.setErrorHandler((error, _req, reply) => {
   if (error instanceof AppError) return reply.code(error.status).send({ error: error.message });
+  if (error instanceof ApplyRunError) return reply.code(409).send({ error: error.message });
   if (error instanceof z.ZodError) return reply.code(400).send({ error: error.issues[0]?.message ?? 'Check the form and try again.' });
   const detail = error as { statusCode?: number; message?: string };
   const status = typeof detail.statusCode === 'number' && detail.statusCode < 500 ? detail.statusCode : 500;
@@ -451,7 +506,13 @@ app.get('/api/state', () => {
   syncNativeTitles(runs);
   void syncNativeCatalog();
   const trash = listTrash();
-  return { ...dashboardCatalog(runs, trash), trash, workspaceRoot, mcps: listMcps(), providers,
+  const catalog = dashboardCatalog(runs, trash);
+  const visibleIds = new Set(catalog.runs.map(run => run.id));
+  const comparisons = (db.prepare('SELECT value FROM comparisons ORDER BY rowid DESC').all() as { value: string }[])
+    .map(row => JSON.parse(row.value) as Comparison)
+    .filter(comparison => Object.values(comparison.runs).some(id => visibleIds.has(id)))
+    .map(comparison => ({ ...comparison, checking: checkingComparisons.has(comparison.id) }));
+  return { ...catalog, comparisons, trash, workspaceRoot, mcps: listMcps(), providers,
     nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns), nativeReviews: listNativeReviews() };
 });
 
@@ -464,7 +525,8 @@ app.post('/api/trash', req => {
   const chat = kind === 'chat' ? chats.find(chat => chat.id === id) : undefined;
   if (!project && !chat) throw new AppError(404, kind === 'project' ? 'Project not found.' : 'Chat not found.');
   if (project?.standalone) throw new AppError(409, 'Move individual chats to Trash from this folder.');
-  const active = (id: string) => preparing.has(id) || processes.has(id) || renaming.has(id) || nativeTurns.get(id)?.status === 'running';
+  const active = (id: string) => preparing.has(id) || processes.has(id) || checkingRuns.has(id) || applyingRuns.has(id) ||
+    renaming.has(id) || nativeTurns.get(id)?.status === 'running';
   if ((project && ([...startingProjects.values()].includes(project.path) ||
       chats.some(chat => chat.projectId === project.id && active(chat.id)))) || (chat && active(chat.id))) {
     throw new AppError(409, 'Wait for the active chat to finish or stop it before moving this to Trash.');
@@ -653,8 +715,9 @@ app.post('/api/jira/issue', async (req, reply) => {
   }
 });
 
+const repositoryPathSchema = z.string().trim().min(1).max(4096);
 const repositoryInput = sessionInput.extend({
-  projectId: idSchema.optional(), repositoryPath: z.string().trim().min(1).max(4096).optional(),
+  projectId: idSchema.optional(), repositoryPath: repositoryPathSchema.optional(),
   jiraIssueUrl: z.string().trim().max(2048).refine(url => !!jiraIssueLink(url), 'Enter a Jira Cloud ticket URL.').optional(),
   workspaceMode: z.enum(['local', 'worktree']).default('worktree'),
   allowGitWrites: z.boolean().default(false),
@@ -662,15 +725,46 @@ const repositoryInput = sessionInput.extend({
   .refine(value => !value.allowGitWrites || (value.workspaceMode === 'local' && value.agent === 'codex'),
     'Git write permission is available for Codex in a local checkout.');
 
+function selectedMcps(ids: string[]) {
+  const mcps = listMcps().filter(server => ids.includes(server.id));
+  if (mcps.length !== new Set(ids).size) throw new AppError(400, 'An MCP connection was removed. Reselect the connections.');
+  return mcps;
+}
+
+async function createRunWorktree(repository: { path: string; base: string }, id: string) {
+  const directory = join(data, 'runs', id);
+  await mkdir(directory, { recursive: true, mode: 0o700 });
+  const worktree = join(directory, 'worktree');
+  try { await git(repository.path, ['worktree', 'add', '--detach', worktree, repository.base]); }
+  catch (error) {
+    await git(repository.path, ['worktree', 'remove', '--force', worktree]).catch(() => {});
+    await rmdir(directory).catch(() => {});
+    throw error;
+  }
+  return worktree;
+}
+
+function newRun(id: string, project: SavedProject, input: Pick<z.infer<typeof sessionInput>, 'agent' | 'task' | 'model'>,
+  mcps: Mcp[], worktree: string, base: string | null): Run {
+  const now = Date.now();
+  return {
+    id, projectId: project.id, agent: input.agent, model: input.model || undefined, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
+    status: 'running', updated: now, created: now, worktree, base, sessionId: null, mcps, queued: null,
+    geminiBackend: input.agent === 'gemini' ? providers.gemini.backend : undefined,
+  };
+}
+
+function requireProvider(agent: Run['agent']) {
+  if (providers[agent]?.auth === 'sign-in-required') throw new AppError(409, `Sign in to ${names[agent]} with the official CLI, then refresh agent status.`);
+  if (!providers[agent]?.installed) throw new AppError(409, `Install the ${names[agent]} CLI, then refresh agent status.`);
+}
+
 async function startSession(input: z.infer<typeof sessionInput>, repository?: z.infer<typeof repositoryInput>) {
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
   const savedProject = repository?.projectId ? listProjects().find(candidate => candidate.id === repository.projectId) : undefined;
   if (repository?.projectId && !savedProject) throw new AppError(404, 'Project not found.');
-  const mcps = listMcps().filter(server => input.mcpIds.includes(server.id));
-  if (mcps.length !== new Set(input.mcpIds).size) throw new AppError(400, 'An MCP connection was removed. Reselect the connections.');
-  const unsigned = providers[input.agent]?.auth === 'sign-in-required';
-  if (unsigned) throw new AppError(409, 'Sign in with the official CLI, then refresh agent status.');
-  if (!providers[input.agent]?.installed) throw new AppError(409, 'Install this agent’s CLI, then refresh agent status.');
+  const mcps = selectedMcps(input.mcpIds);
+  requireProvider(input.agent);
   const id = randomUUID();
   preparing.add(id);
   try {
@@ -685,6 +779,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: z.
       base = gitRepo.base;
       if (repository.workspaceMode === 'local') {
         worktree = gitRepo.path;
+        if (applyingTargets.has(worktree)) throw new AppError(409, 'Wait for the comparison patch to finish applying to this checkout.');
         if (repository.allowGitWrites) {
           const metadata = await stat(join(worktree, '.git')).catch(() => undefined);
           if (!metadata?.isDirectory() || await realpath(join(worktree, '.git')) !== join(worktree, '.git')) {
@@ -692,10 +787,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: z.
           }
         }
       } else {
-        const directory = join(data, 'runs', id);
-        await mkdir(directory, { recursive: true, mode: 0o700 });
-        worktree = join(directory, 'worktree');
-        await git(gitRepo.path, ['worktree', 'add', '--detach', worktree, base]);
+        worktree = await createRunWorktree(gitRepo, id);
       }
       project = savedProject ?? registerProject(gitRepo.path);
     } else {
@@ -704,9 +796,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: z.
       project = registerProject(chatRoot, 'Standalone chats');
     }
     const run: Run = {
-      id, projectId: project.id, agent: input.agent, model: input.model || undefined, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
-      status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
-      geminiBackend: input.agent === 'gemini' ? providers.gemini.backend : undefined,
+      ...newRun(id, project, input, mcps, worktree, base),
       jiraIssue: repository?.jiraIssueUrl ? jiraIssueLink(repository.jiraIssueUrl) ?? undefined : undefined,
       workspaceMode: repository?.workspaceMode, allowGitWrites: repository?.allowGitWrites || undefined,
     };
@@ -727,6 +817,164 @@ app.post('/api/runs', async (req, reply) => {
 });
 
 app.post('/api/chats', async (req, reply) => reply.code(201).send(await startSession(sessionInput.strict().parse(req.body))));
+
+const comparisonInput = sessionInput.pick({ task: true, mcpIds: true }).extend({
+  repositoryPath: repositoryPathSchema, claudeModel: modelSchema, codexModel: modelSchema,
+}).strict();
+
+app.post('/api/comparisons', async (req, reply) => {
+  const input = comparisonInput.parse(req.body);
+  if (processes.size + preparing.size > 1) throw new AppError(409, 'A comparison needs two available run slots. Try again when another run finishes.');
+  const mcps = selectedMcps(input.mcpIds);
+  for (const agent of comparisonAgents) requireProvider(agent);
+  const id = randomUUID();
+  const ids = { claude: randomUUID(), codex: randomUUID() };
+  preparing.add(ids.claude);
+  preparing.add(ids.codex);
+  try {
+    const repository = await resolveRepository(input.repositoryPath);
+    if (isTrashed('project', repository.path)) throw new AppError(409, 'Restore this project from Trash before starting a comparison.');
+    startingProjects.set(id, repository.path);
+    const worktrees: string[] = [];
+    let runs: Run[];
+    let comparison: Comparison;
+    try {
+      for (const agent of comparisonAgents) worktrees.push(await createRunWorktree(repository, ids[agent]));
+      db.exec('BEGIN');
+      try {
+        const project = registerProject(repository.path);
+        runs = comparisonAgents.map((agent, index) => ({
+          ...newRun(ids[agent], project, { agent, task: input.task, model: input[`${agent}Model`] }, mcps, worktrees[index], repository.base),
+          workspaceMode: 'worktree',
+        }));
+        comparison = { id, projectId: project.id, task: input.task, base: repository.base, created: Date.now(), runs: ids };
+        for (const run of runs) saveRun(run);
+        db.prepare('INSERT INTO comparisons (id, value) VALUES (?, ?)').run(comparison.id, JSON.stringify(comparison));
+        db.exec('COMMIT');
+      } catch (error) {
+        db.exec('ROLLBACK');
+        throw error;
+      }
+    } catch (error) {
+      for (const worktree of worktrees) {
+        try {
+          await git(repository.path, ['worktree', 'remove', '--force', worktree]);
+          await rmdir(dirname(worktree));
+        } catch (cleanupError) { console.error(cleanupError); }
+      }
+      console.error(error);
+      throw new AppError(409, 'Could not prepare both comparison worktrees. Check the repository and try again.');
+    }
+    for (const run of runs) void runTurn(run, input.task);
+    return reply.code(201).send(comparison);
+  } catch (error) {
+    preparing.delete(ids.claude);
+    preparing.delete(ids.codex);
+    throw error;
+  } finally {
+    startingProjects.delete(id);
+  }
+});
+
+const comparisonIdParams = z.object({ id: idSchema });
+const branchApplyInput = z.object({ agent: z.enum(comparisonAgents), path: z.string().min(1).max(4096) });
+const branchApplyConfirm = branchApplyInput.extend({ token: z.string().regex(/^[a-f0-9]{64}$/) }).strict();
+
+function withinCheckout(path: string, checkout: string) {
+  const child = relative(checkout, path);
+  return !isAbsolute(child) && child !== '..' && !child.startsWith('../');
+}
+
+async function comparisonTargets(id: string) {
+  const { comparison } = getComparison(id);
+  const project = listProjects().find(project => project.id === comparison.projectId)!;
+  try { return { comparison, targets: await branchCheckouts(project.path), preferredPath: project.path }; }
+  catch { throw new AppError(409, 'Git could not read the project’s branch checkouts. Check that the repository is available.'); }
+}
+
+app.get('/api/comparisons/:id/apply-targets', async (req, reply) => {
+  const { targets, preferredPath } = await comparisonTargets(comparisonIdParams.parse(req.params).id);
+  return reply.header('Cache-Control', 'no-store').send({ targets, preferredPath });
+});
+
+async function comparisonApplication(id: string, input: z.infer<typeof branchApplyInput>, token?: string) {
+  const { comparison, targets } = await comparisonTargets(id);
+  const target = targets.find(target => target.path === input.path);
+  if (!target) throw new AppError(409, 'Choose an available checkout with a branch from this repository.');
+  const run = visibleRun(comparison.runs[input.agent]);
+  if (run.status === 'running' || preparing.has(run.id) || processes.has(run.id) || checkingRuns.has(run.id) || applyingRuns.has(run.id)) {
+    throw new AppError(409, 'Wait for the source run and its smoke tests to finish.');
+  }
+  if (run.worktree === target.path) throw new AppError(409, 'Choose a branch checkout other than the source worktree.');
+  const targetActive = [...startingProjects.values()].includes(target.path) ||
+    listRuns().some(run => run.worktree === target.path && run.status === 'running') ||
+    [...nativeTurnFolders.values()].some(path => withinCheckout(path, target.path));
+  if (applyingTargets.has(target.path) || targetActive) {
+    throw new AppError(409, 'Wait for active work in the target checkout to finish.');
+  }
+  if (!token) return reviewRunPatch(run, target);
+  applyingTargets.add(target.path);
+  applyingRuns.add(run.id);
+  try {
+    const { files } = await reviewRunPatch(run, target, token);
+    changed();
+    return { target, files };
+  } finally {
+    applyingTargets.delete(target.path);
+    applyingRuns.delete(run.id);
+  }
+}
+
+app.post('/api/comparisons/:id/apply-preview', async (req, reply) => {
+  const input = branchApplyInput.strict().parse(req.body);
+  const preview = await comparisonApplication(comparisonIdParams.parse(req.params).id, input);
+  return reply.header('Cache-Control', 'no-store').send(preview);
+});
+
+app.post('/api/comparisons/:id/apply', async req => {
+  const input = branchApplyConfirm.parse(req.body);
+  return comparisonApplication(comparisonIdParams.parse(req.params).id, input, input.token);
+});
+
+const commandInput = z.object({
+  program: z.string().trim().min(1, 'Enter a smoke test program.').max(4096)
+    .refine(value => !/[\p{Cc}]/u.test(value) && (isAbsolute(value) || !/\s/u.test(value)),
+      'Enter one executable. Put arguments in the arguments field.'),
+  args: z.array(z.string().max(4000).refine(arg => !arg.includes('\0'))).max(32),
+}).strict();
+
+app.get('/api/comparisons/:id/smoke', (req, reply) => {
+  const { smoke } = getComparison(idSchema.parse((req.params as { id: string }).id));
+  return reply.header('Cache-Control', 'no-store').send({ smoke });
+});
+
+app.post('/api/comparisons/:id/smoke', async req => {
+  const { comparison } = getComparison(idSchema.parse((req.params as { id: string }).id));
+  const { program, args } = commandInput.parse(req.body);
+  if (checkingComparisons.has(comparison.id)) throw new AppError(409, 'Smoke tests are already running for this comparison.');
+  const claude = visibleRun(comparison.runs.claude);
+  const codex = visibleRun(comparison.runs.codex);
+  const runs = [claude, codex];
+  if (runs.some(run => run.status === 'running' || preparing.has(run.id) || processes.has(run.id) || applyingRuns.has(run.id))) {
+    throw new AppError(409, 'Wait for both agents to finish before running smoke tests.');
+  }
+  checkingComparisons.add(comparison.id);
+  for (const run of runs) checkingRuns.add(run.id);
+  changed();
+  try {
+    const claudeResult = await runSmokeCommand(claude.worktree, program, args);
+    if (shuttingDown) throw new AppError(503, 'The runner stopped before the comparison smoke tests finished.');
+    const codexResult = await runSmokeCommand(codex.worktree, program, args);
+    if (shuttingDown) throw new AppError(503, 'The runner stopped before the comparison smoke tests finished.');
+    const smoke: ComparisonSmoke = { program, args, at: Date.now(), results: { claude: claudeResult, codex: codexResult } };
+    db.prepare('UPDATE comparisons SET smoke=? WHERE id=?').run(JSON.stringify(smoke), comparison.id);
+    return { smoke };
+  } finally {
+    checkingComparisons.delete(comparison.id);
+    for (const run of runs) checkingRuns.delete(run.id);
+    changed();
+  }
+});
 
 app.post('/api/runs/:id/repository', async req => {
   const id = idSchema.parse((req.params as { id: string }).id);
@@ -873,10 +1121,14 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
   const request = prompt + jiraReferenceHint(prompt);
   const session = getNativeSession(id);
   if (session.archivedAt) throw new AppError(409, 'Restore this chat in its original agent before continuing.');
+  if ([...applyingTargets].some(path => withinCheckout(session.cwd, path))) {
+    throw new AppError(409, 'Wait for the comparison patch to finish applying to this checkout.');
+  }
   if (!idSchema.safeParse(session.sessionId).success) throw new AppError(409, 'This chat has no supported native session ID.');
   if (processes.has(id) || preparing.has(id)) throw new AppError(409, 'Wait for the current reply before sending another follow-up.');
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
   preparing.add(id);
+  nativeTurnFolders.set(id, session.cwd);
   try {
     const referencePaths = await resolveImages(session.agent, references);
     if (!(await stat(session.cwd).catch(() => undefined))?.isDirectory()) {
@@ -937,6 +1189,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
         finally { await snapshot.discard().catch(() => {}); }
       }
       preparing.delete(id);
+      nativeTurnFolders.delete(id);
       turn.status = active?.interruption ? 'stopped' : failed || permissionDenied ? 'failed' : 'completed';
       if (turn.status === 'failed') {
         if (conflict || modelError) turn.notStarted = true;
@@ -1011,6 +1264,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     return reply.code(202).send(turn);
   } finally {
     preparing.delete(id);
+    if (nativeTurns.get(id)?.status !== 'running') nativeTurnFolders.delete(id);
   }
 });
 
@@ -1127,6 +1381,10 @@ app.post('/api/runs/:id/follow-up', async req => {
   if (references.length) await resolveImages(initial.agent, references);
   const run = visibleRun(id);
   if (run.archivedAt) throw new AppError(409, 'Restore this session before continuing it.');
+  if (checkingRuns.has(id)) throw new AppError(409, 'Wait for comparison smoke tests to finish before continuing this run.');
+  if (applyingRuns.has(id) || applyingTargets.has(run.worktree)) {
+    throw new AppError(409, 'Wait for the comparison patch to finish applying.');
+  }
   if (preparing.has(run.id) && run.status !== 'running') throw new AppError(409, 'Wait for the repository attachment to finish.');
   if (run.status === 'running') {
     run.queued = prompt;
@@ -1188,6 +1446,7 @@ app.post('/api/runs/:id/review', async req => {
 if (existsSync(join(root, 'dist', 'index.html'))) await app.register(fastifyStatic, { root: join(root, 'dist') });
 for (const signal of ['SIGINT', 'SIGTERM'] as const) {
   process.once(signal, () => {
+    shuttingDown = true;
     clearInterval(titleTimer);
     clearInterval(catalogTimer);
     for (const [id, active] of processes) {
@@ -1196,6 +1455,11 @@ for (const signal of ['SIGINT', 'SIGTERM'] as const) {
       terminate(active.child, 'SIGTERM');
     }
     for (const subscriber of subscribers) subscriber.end();
+    for (const child of smokeProcesses) {
+      terminate(child, 'SIGKILL');
+      child.stdout?.destroy();
+      child.stderr?.destroy();
+    }
     void app.close();
   });
 }

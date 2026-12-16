@@ -4,10 +4,11 @@ import { createRoot } from 'react-dom/client';
 import {
   Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, Clock,
   Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, ListTodo, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
-  Send, Square, SquarePlus, Terminal, FlaskConical, Trash2, X,
+  Send, Square, SquarePlus, Terminal, FlaskConical, Columns2, Trash2, X,
 } from 'lucide-react';
-import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
+import { agents, canBulkArchive, comparisonAgents, defaultRepositoryPath, isNativeSession, names } from './types.ts';
 import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, Log, ModelChoice, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
+import type { BranchApplyPreview, BranchCheckout, CommandSmokeResult, Comparison, ComparisonAgent, ComparisonSmoke } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -18,8 +19,8 @@ import { GitHubReviewPanel } from './github-review.tsx';
 import { Backgrounds } from './backgrounds.tsx';
 import { JiraAssigned } from './jira-assigned.tsx';
 
-type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke' | 'jira';
-type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
+type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke' | 'jira' | 'comparisons';
+type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp' | 'comparison';
 type ActivityTab = 'activity' | 'diff' | 'github';
 type Placement = 'replace' | 'above';
 type SessionPanel = { sessionId: string; tab: ActivityTab; collapsed?: boolean };
@@ -53,6 +54,7 @@ const nav = [
   { id: 'runs', label: 'Sessions', icon: Activity },
   { id: 'connections', label: 'MCP Connections', icon: Plug },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
+  { id: 'comparisons', label: 'Comparisons', icon: Columns2 },
   { id: 'smoke', label: 'Smoke test', icon: FlaskConical },
   { id: 'jira', label: 'Jira', icon: ListTodo },
 ] as const;
@@ -486,10 +488,10 @@ function RunWorkspaceField({ agent }: { agent: Agent }) {
   </fieldset>;
 }
 
-function Modal({ title, onClose, children }: { title: string; onClose: () => void; children: ReactNode }) {
+function Modal({ title, onClose, children, className }: { title: string; onClose: () => void; children: ReactNode; className?: string }) {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => { ref.current?.showModal(); }, []);
-  return <dialog ref={ref} onCancel={event => { event.preventDefault(); onClose(); }}
+  return <dialog ref={ref} className={className} onCancel={event => { event.preventDefault(); onClose(); }}
     onClick={event => { if (event.target === event.currentTarget) onClose(); }} aria-labelledby="dialog-title">
     <section className="modal-inner">
       <div className="modal-head"><h2 id="dialog-title">{title}</h2><button className="icon-button" onClick={onClose} aria-label="Close"><X size={20} /></button></div>
@@ -694,23 +696,24 @@ const modelPresets = {
   ],
 };
 
-function ModelField({ agent, model, disabled, compact, geminiBackend, geminiModels }: {
+function ModelField({ agent, model, disabled, compact, geminiBackend, geminiModels, fieldName, label }: {
   agent: Agent; model?: string; disabled?: boolean; compact?: boolean; geminiBackend?: Run['geminiBackend']; geminiModels?: ModelChoice[];
+  fieldName?: string; label?: string;
 }) {
   const presets = agent === 'gemini' && geminiBackend === 'antigravity' ? geminiModels ?? [] : modelPresets[agent];
-  return <ModelButtons presets={presets} model={model} disabled={disabled} compact={compact} />;
+  return <ModelButtons presets={presets} model={model} disabled={disabled} compact={compact} fieldName={fieldName} label={label} />;
 }
 
-function ModelButtons({ presets, model, disabled, compact }: {
-  presets: ModelChoice[]; model?: string; disabled?: boolean; compact?: boolean;
+function ModelButtons({ presets, model, disabled, compact, fieldName = 'model', label = 'Model' }: {
+  presets: ModelChoice[]; model?: string; disabled?: boolean; compact?: boolean; fieldName?: string; label?: string;
 }) {
   const [choice, setSelected] = useState<string | null | undefined>(model);
   const selected = choice && !presets.some(preset => preset.id === choice) ? null : choice;
   const [customModel, setCustomModel] = useState(() => selected === null ? model ?? '' : '');
 
   return <fieldset disabled={disabled} className={compact ? 'compact-model' : undefined}>
-    {!compact && <legend>Model</legend>}
-    {compact || presets.length > 6 ? <select aria-label="Model" value={selected === null ? 'custom' : selected ?? ''} onChange={event => {
+    {!compact && <legend>{label}</legend>}
+    {compact || presets.length > 6 ? <select aria-label={label} value={selected === null ? 'custom' : selected ?? ''} onChange={event => {
       const value = event.target.value;
       setSelected(value === 'custom' ? null : value);
     }}>
@@ -724,10 +727,10 @@ function ModelButtons({ presets, model, disabled, compact }: {
       <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
     </div>}
     {selected === null
-      ? <input name="model" aria-label="Custom model ID" placeholder="Enter model ID" maxLength={256} required pattern={String.raw`\s*\S+\s*`}
+      ? <input name={fieldName} aria-label={label === 'Model' ? 'Custom model ID' : `Custom ${label} ID`} placeholder="Enter model ID" maxLength={256} required pattern={String.raw`\s*\S+\s*`}
         value={customModel} onChange={event => setCustomModel(event.currentTarget.value)}
         autoCapitalize="none" spellCheck={false} />
-      : selected !== undefined && <input type="hidden" name="model" value={selected} />}
+      : selected !== undefined && <input type="hidden" name={fieldName} value={selected} />}
   </fieldset>;
 }
 
@@ -1240,6 +1243,219 @@ function SmokePanel() {
   </>;
 }
 
+function ComparisonDiff({ run }: { run: Run }) {
+  const [diff, setDiff] = useState<Diff>();
+  const [error, setError] = useState('');
+  const [reload, setReload] = useState(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    setError('');
+    void api<Diff>(`/runs/${run.id}/diff`, undefined, undefined, controller.signal).then(setDiff).catch((error: Error) => {
+      if (!controller.signal.aborted) setError(error.message);
+    });
+    return () => controller.abort();
+  }, [run.id, run.updated, reload]);
+
+  return <>
+    <div className="diff-header"><h3>Changes from base</h3>
+      <button type="button" className="secondary" onClick={() => setReload(value => value + 1)}><RefreshCw size={14} /> Refresh diff</button>
+    </div>
+    {error ? <p className="error" role="alert">{error}</p> : !diff ? <p className="muted">Loading diff…</p>
+      : diff.patch ? <DiffPatch patch={diff.patch} /> : <p className="muted">No file changes since the starting commit.</p>}
+    {diff?.truncated && <p className="muted">This preview is trimmed. Open the checkout to see the full diff.</p>}
+  </>;
+}
+
+function ApplyComparisonDialog({ comparison, agent, onClose, onApplied }: {
+  comparison: Comparison; agent: ComparisonAgent; onClose: () => void;
+  onApplied: (result: { target: BranchCheckout; files: string[] }) => void;
+}) {
+  const [targets, setTargets] = useState<BranchCheckout[]>();
+  const [path, setPath] = useState('');
+  const [preview, setPreview] = useState<BranchApplyPreview>();
+  const [busy, setBusy] = useState<'preview' | 'apply'>();
+  const [error, setError] = useState('');
+  const endpoint = `/comparisons/${comparison.id}`;
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<{ targets: BranchCheckout[]; preferredPath: string }>(endpoint + '/apply-targets', undefined, undefined, controller.signal)
+      .then(({ targets, preferredPath }) => {
+        setTargets(targets);
+        setPath(targets.find(target => target.path === preferredPath)?.path ?? (targets.length === 1 ? targets[0].path : ''));
+      })
+      .catch((error: Error) => { if (!controller.signal.aborted) setError(error.message); });
+    return () => controller.abort();
+  }, [endpoint]);
+
+  async function getPreview(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (!path || busy) return;
+    setBusy('preview');
+    setError('');
+    setPreview(undefined);
+    try { setPreview(await api<BranchApplyPreview>(endpoint + '/apply-preview', { agent, path })); }
+    catch (error) { setError((error as Error).message); }
+    finally { setBusy(undefined); }
+  }
+
+  async function apply() {
+    if (!preview?.token || busy) return;
+    setBusy('apply');
+    setError('');
+    try {
+      const result = await api<{ target: BranchCheckout; files: string[] }>(endpoint + '/apply', { agent, path, token: preview.token });
+      onApplied(result);
+    } catch (error) {
+      setError((error as Error).message);
+      setPreview(undefined);
+    } finally { setBusy(undefined); }
+  }
+
+  return <Modal className="branch-apply-dialog" title={`Apply ${names[agent]} changes`} onClose={() => { if (!busy) onClose(); }}>
+    <form className="modal-form" onSubmit={getPreview}>
+      {!targets && !error && <p role="status" className="muted">Loading branch checkouts…</p>}
+      {targets && (targets.length ? <>
+        <label>Target branch checkout<select value={path} required disabled={!!busy} onChange={event => {
+          setPath(event.target.value);
+          setPreview(undefined);
+          setError('');
+        }}>
+          <option value="" disabled>Choose a branch checkout</option>
+          {targets.map(target => <option key={target.path} value={target.path}>{target.branch} · {target.path}</option>)}
+        </select></label>
+        <p className="form-note">Applying stages the run’s changes in the selected checkout for you to commit.</p>
+        <button className="secondary branch-preview-button" type="submit" disabled={!path || !!busy}>
+          {busy === 'preview' ? <LoaderCircle className="spin" size={16} /> : <GitBranch size={16} />}
+          {busy === 'preview' ? 'Checking patch…' : preview ? 'Refresh preview' : 'Preview changes'}
+        </button>
+      </> : <p className="muted">No branch checkouts are available for this repository.</p>)}
+    </form>
+    {preview && <section aria-label="Patch preview" className="branch-preview">
+      <h3>{preview.files.length ? `${preview.files.length} ${preview.files.length === 1 ? 'file' : 'files'} to apply` : 'No changes to apply'}</h3>
+      <p className="muted">Target <strong>{preview.target.branch}</strong> at <code title={preview.head}>{preview.head.slice(0, 12)}</code></p>
+      {preview.overlaps.length > 0 && <div className="error" role="alert"><strong>Overlapping local edits</strong>
+        <ul>{preview.overlaps.map(path => <li key={path}><code>{path}</code></li>)}</ul>
+      </div>}
+      {preview.conflicts.length > 0 && <div className="error" role="alert"><strong>Git conflicts</strong>
+        <pre>{preview.conflicts.join('\n')}</pre>
+      </div>}
+      {preview.token && <p className="muted" role="status">Git check passed. No overlapping local edits.</p>}
+      {preview.patch && <DiffPatch patch={preview.patch} />}
+    </section>}
+    {error && <p className="error branch-preview" role="alert">{error}</p>}
+    <div className="modal-actions branch-preview-actions">
+      <button type="button" className="secondary" onClick={onClose} disabled={!!busy}>Cancel</button>
+      <button type="button" className="primary" onClick={() => void apply()} disabled={!preview?.token || !!busy}>
+        {busy === 'apply' && <LoaderCircle className="spin" size={16} />}
+        {busy === 'apply' ? 'Applying…' : 'Apply and stage'}
+      </button>
+    </div>
+  </Modal>;
+}
+
+function ComparisonSide({ agent, run, result, checkedAt, openRun, selectApply, checking }: {
+  agent: ComparisonAgent; run?: Run; result?: CommandSmokeResult; checkedAt?: number; openRun: (run: Run) => void;
+  selectApply: (agent: ComparisonAgent) => void; checking: boolean;
+}) {
+  return <section className="panel comparison-side" aria-label={names[agent]}>
+    <div className="panel-head"><div><AgentIcon agent={agent} small /><h2>{names[agent]}</h2>
+      {run && <StatusChip status={run.status} label={runStatusLabel(run)} />}</div>
+      {run && <div className="comparison-side-actions">
+        <button type="button" className="secondary" onClick={() => openRun(run)}>Open run</button>
+        <button type="button" className="secondary" disabled={checking || run.status === 'running'}
+          onClick={() => selectApply(agent)}>Apply to branch</button>
+      </div>}
+    </div>
+    <div className="comparison-side-body">
+      {run ? <p className="muted"><strong>{run.model || 'Provider default'}</strong> · <code>{run.worktree}</code></p>
+        : <p className="muted">This run is in Trash.</p>}
+      <h3>Smoke test</h3>
+      {result ? <>
+        <StatusChip status={result.passed ? 'review' : 'failed'} label={result.passed ? 'Passed' : 'Failed'} />
+        <p>{result.detail} <span className="muted">{(result.durationMs / 1000).toFixed(1)}s</span></p>
+        {checkedAt && <p className="muted">Checked {new Date(checkedAt).toLocaleString()}</p>}
+        {result.output && <details className="comparison-output"><summary>Command output</summary><pre>{result.output}</pre></details>}
+        {result.truncated && <p className="muted">Showing the end of the command output.</p>}
+      </> : <p className="muted">No smoke test result yet.</p>}
+      {run && (run.status === 'running' ? <p className="muted">Changes will appear when this turn ends.</p> : <ComparisonDiff run={run} />)}
+    </div>
+  </section>;
+}
+
+function ComparisonDetail({ comparison, runs, openRun, refresh }: {
+  comparison: State['comparisons'][number]; runs: Run[]; openRun: (run: Run) => void; refresh: () => Promise<void>;
+}) {
+  const [smoke, setSmoke] = useState<ComparisonSmoke | null>();
+  const [saving, setSaving] = useState(false);
+  const [error, setError] = useState('');
+  const [applyAgent, setApplyAgent] = useState<ComparisonAgent>();
+  const [applied, setApplied] = useState('');
+  const endpoint = `/comparisons/${comparison.id}/smoke`;
+  useEffect(() => {
+    if (comparison.checking) return;
+    const controller = new AbortController();
+    void api<{ smoke: ComparisonSmoke | null }>(endpoint, undefined, undefined, controller.signal)
+      .then(({ smoke }) => setSmoke(smoke))
+      .catch((error: Error) => {
+        if (!controller.signal.aborted) { setError(error.message); setSmoke(previous => previous ?? null); }
+      });
+    return () => controller.abort();
+  }, [endpoint, comparison.checking]);
+
+  const pair = {
+    claude: runs.find(run => run.id === comparison.runs.claude),
+    codex: runs.find(run => run.id === comparison.runs.codex),
+  };
+  const checking = saving || comparison.checking;
+  const missing = !pair.claude || !pair.codex;
+  const agentsWorking = pair.claude?.status === 'running' || pair.codex?.status === 'running';
+  async function check(event: FormEvent<HTMLFormElement>) {
+    event.preventDefault();
+    if (checking || missing || agentsWorking) return;
+    const form = new FormData(event.currentTarget);
+    const args = String(form.get('args')).split('\n').filter(Boolean);
+    setSaving(true);
+    setError('');
+    try {
+      const { smoke } = await api<{ smoke: ComparisonSmoke }>(endpoint, { program: form.get('program'), args });
+      setSmoke(smoke);
+      await refresh();
+    } catch (error) { setError((error as Error).message); }
+    finally { setSaving(false); }
+  }
+
+  return <>
+    {applied && <p className="comparison-applied" role="status">{applied}</p>}
+    <section className="panel comparison-setup" aria-label="Comparison setup">
+      <p>Base commit <code>{comparison.base}</code></p>
+      <details><summary>Shared prompt</summary><p className="comparison-prompt">{comparison.task}</p></details>
+      {smoke !== undefined && <form className="comparison-smoke-form" onSubmit={check}>
+        <label>Smoke test program<input name="program" placeholder="npm" defaultValue={smoke?.program} maxLength={4096} required disabled={checking} /></label>
+        <label>Arguments <span className="muted">(one per line)</span>
+          <textarea name="args" rows={2} placeholder={'run\nsmoke'} defaultValue={smoke?.args.join('\n')} disabled={checking} /></label>
+        <button type="submit" className="primary" disabled={checking || missing || agentsWorking}>
+          {checking ? <LoaderCircle className="spin" size={16} /> : <FlaskConical size={16} />}
+          {checking ? 'Running smoke tests…' : 'Run smoke tests'}
+        </button>
+      </form>}
+      <p className="muted form-note" role="status">{checking ? 'Running the same command in each worktree, Claude first.' :
+        missing ? 'Restore both runs to run smoke tests.' : agentsWorking ? 'Smoke tests are available once both agents stop working.' :
+          'The command runs in each worktree with a 60-second limit per checkout.'}</p>
+      {error && <p className="error" role="alert">{error}</p>}
+    </section>
+    <div className="comparison-columns">
+      {comparisonAgents.map(agent => <ComparisonSide key={agent} agent={agent} run={pair[agent]} result={smoke?.results[agent]}
+        checkedAt={smoke?.at} openRun={openRun} selectApply={setApplyAgent} checking={checking} />)}
+    </div>
+    {applyAgent && <ApplyComparisonDialog comparison={comparison} agent={applyAgent} onClose={() => setApplyAgent(undefined)}
+      onApplied={({ target, files }) => {
+        setApplied(`Staged ${files.length} ${files.length === 1 ? 'file' : 'files'} from ${names[applyAgent]} on ${target.branch} in ${target.path}.`);
+        setApplyAgent(undefined);
+        void refresh();
+      }} />}
+  </>;
+}
+
 function App() {
   const [data, setData] = useState<State>();
   const [page, setPage] = useState<Page>('overview');
@@ -1247,6 +1463,7 @@ function App() {
   const [workspace, setWorkspace] = useState(restoreWorkspace);
   const [inboxReviewId, setInboxReviewId] = useState<string>();
   const [attachRunId, setAttachRunId] = useState<string>();
+  const [comparisonId, setComparisonId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
   const [jiraRunTicket, setJiraRunTicket] = useState<JiraIssueDraft>();
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
@@ -1308,6 +1525,9 @@ function App() {
   const reviewSession = selectedReview && nativeById.get(selectedReview.sessionId);
   const readyForReview = inboxEntries.find(entry => entry.kind === 'native' || entry.run.status === 'review');
   const isSessionPage = page === 'overview' || page === 'runs' || page === 'projects';
+  const comparison = data?.comparisons.find(item => item.id === comparisonId) ?? data?.comparisons[0];
+  const unavailableComparisonAgents = comparisonAgents.filter(agent =>
+    !data?.providers[agent].installed || data.providers[agent].auth === 'sign-in-required');
 
   function go(next: Page) { setPage(next); setError(''); }
   function removePanels(ids: Set<string>) {
@@ -1394,6 +1614,15 @@ function App() {
         await api<Run>('/runs/' + chat.id + '/repository', { repositoryPath: form.get('path') });
         await refresh();
         setDialog(undefined);
+      } else if (dialog === 'comparison') {
+        const comparison = await api<Comparison>('/comparisons', {
+          repositoryPath: form.get('path'), task: form.get('task'), mcpIds: form.getAll('mcps'),
+          claudeModel: form.get('claudeModel') ?? undefined, codexModel: form.get('codexModel') ?? undefined,
+        });
+        setComparisonId(comparison.id);
+        await refresh();
+        setDialog(undefined);
+        go('comparisons');
       } else {
         const uploaded = chosenAgent === 'codex' ? await uploadReferences(references) : [];
         setReferences(uploaded);
@@ -1440,7 +1669,8 @@ function App() {
     </header>
     <Backgrounds>{data && <RunningAgents sessions={projectSessions} nativeTurns={data.nativeTurns} />}</Backgrounds>
     <main className={page === 'overview' ? 'main-overview' : 'main-subpage'}>
-      <div className={page === 'overview' ? 'content overview-content' : 'content subpage-content'}>
+      <div className={page === 'overview' ? 'content overview-content' :
+        page === 'comparisons' ? 'content subpage-content comparisons-content' : 'content subpage-content'}>
         {loadError && <p role="alert" className="error page-error">{loadError} <button onClick={() => void refresh()}>Retry</button></p>}
         {!data && !loadError && <div className="loading"><LoaderCircle className="spin" size={22} /> Connecting to your local runner…</div>}
         {data && isSessionPage ? <>
@@ -1533,6 +1763,18 @@ function App() {
                   initialTurn={selectedReview.id} refresh={refresh} />
               </section>}
             </div>
+          </> : data && page === 'comparisons' ? <>
+            <div className="page-heading"><div><h1>Comparisons</h1><p>Review Claude and Codex runs from the same starting commit.</p></div>
+              <button className="secondary" onClick={() => showDialog('comparison')}><Plus size={17} /> New comparison</button></div>
+            {comparison ? <>
+              <label className="comparison-picker">Comparison<select value={comparison.id} onChange={event => setComparisonId(event.target.value)}>
+                {data.comparisons.map(item => <option key={item.id} value={item.id}>
+                  {data.projects.find(project => project.id === item.projectId)?.name} · {item.task.split('\n')[0].slice(0, 75)} · {new Date(item.created).toLocaleString()}
+                </option>)}
+              </select></label>
+              <ComparisonDetail key={comparison.id} comparison={comparison} runs={data.runs} openRun={openRun} refresh={refresh} />
+            </> : <section className="panel"><div className="empty"><span className="empty-icon"><Columns2 size={22} /></span>
+              <strong>No comparisons yet</strong><p>Start Claude and Codex in separate worktrees to compare their changes and smoke tests.</p></div></section>}
           </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}
             runStatus={run => <StatusChip status={run.status} label={runStatusLabel(run)} />}
             startRun={data ? ticket => newSession('run', ticket) : undefined} /> : data && page === 'trash' ? <>
@@ -1554,7 +1796,7 @@ function App() {
       </div>
     </main>
 
-    {dialog && data && <Modal title={dialog === 'run' ? (jiraRunTicket ? `Start a run for ${jiraRunTicket.key}` : 'Start a run') : dialog === 'chat' ? 'New chat' : dialog === 'attach'
+    {dialog && data && <Modal title={dialog === 'comparison' ? 'Compare Claude and Codex' : dialog === 'run' ? (jiraRunTicket ? `Start a run for ${jiraRunTicket.key}` : 'Start a run') : dialog === 'chat' ? 'New chat' : dialog === 'attach'
       ? 'Attach a repository' : dialog === 'project' ? 'Add a project' : 'Add an MCP connection'}
       onClose={closeDialog}>
       <form key={dialog} className="modal-form" onSubmit={submit}>
@@ -1569,7 +1811,21 @@ function App() {
           <label>Streamable HTTP URL<input name="url" type="url" placeholder="https://example.com/mcp" required /></label>
           <label>Bearer token environment variable <span className="muted">(optional)</span><input name="tokenEnv" placeholder="JIRA_MCP_TOKEN" /></label>
           <p className="form-note"><Plug size={16} /> Save the variable name here. Set its value in the shell that starts the dashboard.</p>
+        </> : dialog === 'comparison' ? <>
+          <RunRepositoryField projects={data.projects} />
+          <p className="form-note"><GitBranch size={16} /> Both runs use the repository’s current commit in separate worktrees.</p>
+          {comparisonAgents.map(agent => <ModelField key={agent} agent={agent} disabled={busy}
+            fieldName={`${agent}Model`} label={`${names[agent]} model`} />)}
+          <label>Shared prompt<textarea name="task" rows={4} maxLength={runTaskLimit} required
+            placeholder="Describe what both agents should do…" /></label>
+          <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
+          {unavailableComparisonAgents.map(agent => <p key={agent} className="form-note"><Terminal size={16} />
+            {data.providers[agent].installed ? <>Sign in with <code>{listings[agent].command}</code> and refresh agent status.</>
+              : <>{listings[agent].setup}, then refresh agent status.</>}</p>)}
         </> : <>
+          {dialog === 'run' && !jiraRunTicket && <button type="button" className="secondary" disabled={busy} onClick={() => showDialog('comparison')}>
+            <Columns2 size={17} /> Compare Claude + Codex
+          </button>}
           {jiraRunTicket && <p className="jira-run-ticket"><a href={jiraRunTicket.url} target="_blank" rel="noreferrer">{jiraRunTicket.key}</a> {jiraRunTicket.title}</p>}
           <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
@@ -1589,16 +1845,18 @@ function App() {
               placeholder={jiraRunTicket ? 'Add context or ask for a specific approach…' : dialog === 'run' ? 'Describe what the agent should do…' : `Message ${names[chosenAgent]}…`}
               required={!jiraRunTicket} autoFocus onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
-          {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
             <p className="form-note"><Terminal size={16} /> {data.providers[chosenAgent].installed ? <>Sign in with <code>{listings[chosenAgent].command}</code> and refresh agent status.</> : <>{listings[chosenAgent].setup}, then refresh agent status.</>}</p>}
         </>}
+        {(dialog === 'run' || dialog === 'chat' || dialog === 'comparison') && !!data.mcps.length &&
+          <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}>
+            <input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
         {error && <p className="error" role="alert">{error}</p>}
         <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={closeDialog}>Cancel</button>
-          <button className="primary" type="submit" disabled={busy || ((dialog === 'run' || dialog === 'chat') &&
+          <button className="primary" type="submit" disabled={busy || (dialog === 'comparison' && unavailableComparisonAgents.length > 0) || ((dialog === 'run' || dialog === 'chat') &&
             (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
             {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : dialog === 'chat' ? <Send size={16} /> : <Plus size={17} />}
-            {dialog === 'run' ? 'Start run' : dialog === 'chat' ? 'Send' : dialog === 'attach' ? 'Attach repo' : 'Add'}
+            {dialog === 'comparison' ? 'Start comparison' : dialog === 'run' ? 'Start run' : dialog === 'chat' ? 'Send' : dialog === 'attach' ? 'Attach repo' : 'Add'}
           </button></div>
       </form>
     </Modal>}

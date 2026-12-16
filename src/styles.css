@@ -364,10 +364,8 @@ legend { margin-bottom: 5px; }
 .modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 
 @media (max-width: 1100px) {
-  .topbar nav { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); align-items: stretch; }
-  .topbar nav > button { grid-column: span 3; flex-wrap: wrap; line-height: 1.15; white-space: normal; }
-  .topbar nav > button:nth-child(-n + 4) { grid-column: span 4; }
-  .topbar nav > button:last-child { grid-column: span 2; }
+  .topbar nav { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); align-items: stretch; }
+  .topbar nav > button { flex-wrap: wrap; line-height: 1.15; white-space: normal; }
   .topbar nav > button > span { min-width: 0; overflow-wrap: anywhere; }
   .agent-row { gap: 4px; padding-inline: 5px; }
   .agent-row .agent-icon { width: 23px; height: 23px; font-size: 23px; }
@@ -646,6 +644,33 @@ legend { margin-bottom: 5px; }
 .smoke-panel dt { font-weight: 700; }
 .smoke-panel dd { margin: 0 0 8px; }
 .smoke-panel img { display: block; width: 100%; height: auto; border-radius: 8px; }
+
+.comparisons-content { max-width: 1440px; }
+.comparison-picker { display: block; max-width: 740px; margin-bottom: 12px; font-weight: 700; }
+.comparison-setup, .comparison-side-body { display: grid; align-content: start; justify-items: start; gap: 8px; padding: 12px; }
+.comparison-setup { margin-bottom: 12px; overflow-wrap: anywhere; }
+.comparison-setup details, .comparison-side-body > .diff-files,
+.comparison-side-body > .diff-header, .comparison-output { width: 100%; min-width: 0; }
+.comparison-prompt { margin-top: 6px; white-space: pre-wrap; }
+.comparison-smoke-form { display: grid; width: 100%; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr) auto; gap: 8px; align-items: end; }
+.comparison-smoke-form label { font-weight: 700; }
+.comparison-columns { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; align-items: start; }
+.comparison-side { min-width: 0; }
+.comparison-side > .panel-head, .comparison-side-actions { flex-wrap: wrap; }
+.comparison-side-body { overflow-wrap: anywhere; }
+.comparison-side-body .diff-header { margin-top: 8px; }
+.comparison-output pre { max-height: 18rem; overflow: auto; white-space: pre-wrap; margin: 6px 0 0; padding: 8px; background: var(--inset); }
+.comparison-applied { margin-bottom: 12px; padding: 8px 12px; background: var(--ready-bg); color: var(--ready); overflow-wrap: anywhere; }
+.branch-apply-dialog { width: min(calc(100% - 24px), 820px); }
+.branch-preview-button { justify-self: start; }
+.branch-preview { display: grid; gap: 8px; margin-top: 12px; overflow-wrap: anywhere; }
+.branch-preview pre { white-space: pre-wrap; margin: 4px 0 0; }
+.branch-preview ul { margin: 4px 0 0; padding-left: 20px; }
+.branch-preview-actions { margin-top: 14px; }
+@media (max-width: 700px) {
+  .comparison-columns, .comparison-smoke-form { grid-template-columns: minmax(0, 1fr); }
+  .comparison-smoke-form button { justify-self: start; }
+}
 
 .jira-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; }
 .jira-stats > div { padding: 8px 12px; }

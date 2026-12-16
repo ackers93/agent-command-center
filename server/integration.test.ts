@@ -8,7 +8,7 @@ import { join } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { setTimeout } from 'node:timers/promises';
 import { test } from 'node:test';
-import type { Agent, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeTurn, Run, State } from '../src/types.ts';
+import type { Agent, BranchApplyPreview, BranchCheckout, Comparison, ComparisonSmoke, Diff, FolderSuggestion, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeTurn, Run, State } from '../src/types.ts';
 import { parsePatch } from '../src/diff.ts';
 import { execute } from './providers.ts';
 import { discoverRepositories } from './project-folders.ts';
@@ -766,6 +766,104 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     await waitStatus(localRun.id, 'review');
     assert.equal(await readFile(join(project, 'codex.txt'), 'utf8'), 'Finished codex\n');
     assert.equal((await execute('git', ['-C', project, 'worktree', 'list', '--porcelain'])).stdout, worktreesBefore.stdout);
+
+    const prompt = 'Implement the comparison fixture';
+    const comparison = await request<Comparison>('/comparisons', {
+      repositoryPath: project, task: prompt, mcpIds: [mcp.id], claudeModel: 'sonnet',
+    });
+    assert.equal(comparison.base, (await execute('git', ['-C', project, 'rev-parse', 'HEAD'])).stdout.trim());
+    const [claude, codex] = await Promise.all([waitStatus(comparison.runs.claude, 'review'), waitStatus(comparison.runs.codex, 'review')]);
+    assert.notEqual(claude.worktree, codex.worktree);
+    assert.equal(claude.model, 'sonnet');
+    assert.equal(codex.model, undefined);
+    for (const run of [claude, codex]) {
+      assert.equal(run.task, prompt);
+      assert.equal(run.base, comparison.base);
+      assert.equal(run.workspaceMode, 'worktree');
+      assert.equal((await execute('git', ['-C', run.worktree, 'rev-parse', 'HEAD'])).stdout.trim(), comparison.base);
+      await assert.rejects(readFile(join(run.worktree, 'local-only.txt')), { code: 'ENOENT' });
+      const diff = await request<Diff>(`/runs/${run.id}/diff`);
+      assert.match(diff.patch, new RegExp('\\+Finished ' + run.agent));
+    }
+    const smokePath = `/comparisons/${comparison.id}/smoke`;
+    assert.deepEqual(await request(smokePath), { smoke: null });
+    const comparisonCheck = await request<{ smoke: ComparisonSmoke }>(smokePath, {
+      program: process.execPath, args: ['-e', "const fs = require('node:fs'); console.log(process.cwd()); process.exit(fs.existsSync('claude.txt') ? 0 : 7);"],
+    });
+    assert.equal(comparisonCheck.smoke.results.claude.passed, true);
+    assert.equal(comparisonCheck.smoke.results.codex.passed, false);
+    assert.match(comparisonCheck.smoke.results.codex.detail, /status 7/);
+    assert.equal(comparisonCheck.smoke.results.claude.output.trim(), await realpath(claude.worktree));
+    assert.equal(comparisonCheck.smoke.results.codex.output.trim(), await realpath(codex.worktree));
+    assert.deepEqual(await request(smokePath), comparisonCheck);
+    assert.deepEqual((await state()).comparisons.find(item => item.id === comparison.id), { ...comparison, checking: false });
+
+    const landing = join(directory, 'landing-checkout');
+    await execute('git', ['-C', project, 'worktree', 'add', '-b', 'comparison-target', landing, comparison.base]);
+    const landingPath = await realpath(landing);
+    const comparisonPath = `/comparisons/${comparison.id}`;
+    const targetList = await request<{ targets: BranchCheckout[]; preferredPath: string }>(comparisonPath + '/apply-targets');
+    assert.equal(targetList.preferredPath, checkout);
+    assert.deepEqual(targetList.targets, [{ path: checkout, branch: branch.trim() }, { path: landingPath, branch: 'comparison-target' }]);
+    const previewPath = comparisonPath + '/apply-preview';
+    const codexOverlap = await request<BranchApplyPreview>(previewPath, { agent: 'codex', path: checkout });
+    assert.deepEqual(codexOverlap.overlaps, ['codex.txt']);
+    assert.equal(codexOverlap.token, undefined);
+
+    const source = { agent: 'claude', path: landingPath };
+    const previewLanding = () => request<BranchApplyPreview>(previewPath, source);
+    const applyPath = comparisonPath + '/apply';
+    const blockedApply = (token: string) => fetch(origin + '/api' + applyPath, {
+      method: 'POST', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify({ ...source, token }),
+    });
+    await writeFile(join(claude.worktree, 'committed.txt'), 'from run commit\n');
+    await execute('git', ['-C', claude.worktree, 'add', 'committed.txt']);
+    await execute('git', ['-C', claude.worktree, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Run commit']);
+    await writeFile(join(claude.worktree, 'README.md'), 'changed by Claude\n');
+    const binary = Buffer.from([0, 1, 2, 255]);
+    await writeFile(join(claude.worktree, 'binary.dat'), binary);
+    await writeFile(join(landing, 'keep-staged.txt'), 'existing staged work\n');
+    await execute('git', ['-C', landing, 'add', 'keep-staged.txt']);
+    await writeFile(join(landing, 'keep-local.txt'), 'existing untracked work\n');
+    const firstPreview = await previewLanding();
+    assert.ok(firstPreview.token, JSON.stringify(firstPreview.conflicts));
+    assert.deepEqual(firstPreview.files, ['README.md', 'binary.dat', 'claude.txt', 'committed.txt']);
+    assert.match(firstPreview.patch, /Binary file changes/);
+    await assert.rejects(readFile(join(landing, 'claude.txt')), { code: 'ENOENT' });
+
+    await writeFile(join(landing, 'README.md'), 'uncommitted local edit\n');
+    await execute('git', ['-C', landing, 'add', 'README.md']);
+    assert.deepEqual((await previewLanding()).overlaps, ['README.md']);
+    assert.equal((await blockedApply(firstPreview.token)).status, 409);
+    assert.equal(await readFile(join(landing, 'README.md'), 'utf8'), 'uncommitted local edit\n');
+    await assert.rejects(readFile(join(landing, 'claude.txt')), { code: 'ENOENT' });
+
+    await execute('git', ['-C', landing, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '-m', 'Conflicting target edit', '--', 'README.md']);
+    const conflict = await previewLanding();
+    assert.deepEqual(conflict.overlaps, []);
+    assert.ok(conflict.conflicts.some(error => error.includes('README.md')));
+    assert.equal(conflict.token, undefined);
+    await writeFile(join(landing, 'README.md'), 'original\n');
+    await execute('git', ['-C', landing, '-c', 'user.name=Test', '-c', 'user.email=test@example.com',
+      'commit', '-m', 'Restore target contents', '--', 'README.md']);
+    assert.equal((await blockedApply(firstPreview.token)).status, 409);
+    const nextPreview = await previewLanding();
+    assert.ok(nextPreview.token);
+    await appendFile(join(claude.worktree, 'claude.txt'), 'edited after preview\n');
+    assert.equal((await blockedApply(nextPreview.token)).status, 409);
+    const updatedPreview = await previewLanding();
+    assert.ok(updatedPreview.token);
+    const applied = await request<{ target: BranchCheckout; files: string[] }>(applyPath, { ...source, token: updatedPreview.token });
+    assert.deepEqual(applied.files, updatedPreview.files);
+    assert.deepEqual(applied.target, { path: landingPath, branch: 'comparison-target' });
+    assert.deepEqual(await readFile(join(landing, 'binary.dat')), binary);
+    assert.equal(await readFile(join(landing, 'claude.txt'), 'utf8'), 'Finished claude\nedited after preview\n');
+    assert.equal(await readFile(join(landing, 'keep-local.txt'), 'utf8'), 'existing untracked work\n');
+    assert.equal((await execute('git', ['-C', landing, 'rev-parse', 'HEAD'])).stdout.trim(), updatedPreview.head);
+    assert.deepEqual((await execute('git', ['-C', landing, 'diff', '--cached', '--name-only'])).stdout.trim().split('\n'),
+      [...updatedPreview.files, 'keep-staged.txt']);
+    assert.equal((await execute('git', ['-C', claude.worktree, 'diff', '--cached', '--name-only'])).stdout, '');
   } finally {
     if (server && server.exitCode === null) {
       server.kill('SIGTERM');
