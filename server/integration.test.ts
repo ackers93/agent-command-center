@@ -258,6 +258,7 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     }) + '\n');
     await writeFile(join(directory, '.gemini', 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }));
     for (const name of ['claude', 'codex', 'gemini']) await writeFile(join(bin, name), fixture, { mode: 0o700 });
+    await writeFile(join(bin, 'agy'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
     await execute('git', ['init', project]);
     await writeFile(join(project, 'README.md'), 'original\n');
     await execute('git', ['-C', project, 'add', 'README.md']);

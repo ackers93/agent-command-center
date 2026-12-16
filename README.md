@@ -32,13 +32,15 @@ CLIs on your PATH, then use their normal sign-in flow:
 
 - Claude Code: `claude auth login`
 - Codex: `codex login`
-- Gemini CLI: `gemini`, then choose **Sign in with Google**
+- Gemini: sign in to Google Antigravity, then install the Antigravity CLI (`agy`).
+  The dashboard uses the same sign-in and detects `agy` on PATH, in
+  `~/.local/bin`, or in the project's local providers directory.
 
-A project-local Gemini install is also supported with
+A project-local Gemini CLI install is also supported for eligible Google accounts with
 `npm install --prefix .local/providers @google/gemini-cli`. For that install,
 use `npm run gemini:login` to sign in. After signing in,
-use **Refresh status**. Gemini’s card checks that Google sign-in was selected in the CLI. A run
-confirms the credentials work.
+use **Refresh agent status**. Existing Gemini CLI sessions keep using the
+original CLI for follow-ups.
 
 ## First run
 

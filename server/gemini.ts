@@ -7,7 +7,7 @@ type Message = {
   id?: number | string;
   method?: string;
   error?: { code?: number; message?: string };
-  result?: { sessionId?: string; protocolVersion?: number; stopReason?: string };
+  result?: { sessionId?: string; protocolVersion?: number; stopReason?: string; modes?: { availableModes?: { id: string }[] } };
   params?: {
     toolCall?: { title?: string };
     update?: { sessionUpdate?: string; content?: { text?: string }; title?: string };
@@ -27,6 +27,7 @@ export function runGemini(
   const output = createInterface({ input: child.stdout });
   let prompting = false;
   let done = false;
+  let sessionId: string | null = null;
   const send = (message: object) => { if (input.writable) input.write(JSON.stringify({ jsonrpc: '2.0', ...message }) + '\n'); };
   const complete = () => {
     if (done) return;
@@ -48,6 +49,11 @@ export function runGemini(
     type: 'http', name: server.name, url: server.url,
     headers: server.tokenEnv ? [{ name: 'Authorization', value: 'Bearer ' + env[server.tokenEnv] }] : [],
   }));
+  function startPrompt() {
+    clearTimeout(startupDeadline);
+    prompting = true;
+    send({ id: 3, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: prompt }] } });
+  }
   input.on('error', error => { if (!done && (error as NodeJS.ErrnoException).code !== 'EPIPE') emit({ kind: 'system', text: error.message, failed: true }); });
   output.on('line', line => {
     if (done) return;
@@ -82,16 +88,18 @@ export function runGemini(
       send({ id: 2, method: run.sessionId ? 'session/load' : 'session/new',
         params: { cwd: run.chatCwd ?? run.worktree, mcpServers, ...(run.sessionId ? { sessionId: run.sessionId } : {}) } });
     } else if (message.id === 2) {
-      const sessionId = message.result?.sessionId ?? run.sessionId;
+      sessionId = message.result?.sessionId ?? run.sessionId;
       if (!sessionId) {
         emit({ kind: 'system', text: 'Gemini did not create a session.', failed: true });
         complete();
         return;
       }
-      clearTimeout(startupDeadline);
       emit({ sessionId });
-      prompting = true;
-      send({ id: 3, method: 'session/prompt', params: { sessionId, prompt: [{ type: 'text', text: prompt }] } });
+      if (run.geminiBackend === 'antigravity' && message.result?.modes?.availableModes?.some(mode => mode.id === 'accept-edits')) {
+        send({ id: 4, method: 'session/set_mode', params: { sessionId, modeId: 'accept-edits' } });
+      } else startPrompt();
+    } else if (message.id === 4) {
+      startPrompt();
     } else if (message.id === 3) {
       const reason = message.result?.stopReason;
       if (reason && reason !== 'end_turn' && reason !== 'cancelled') {

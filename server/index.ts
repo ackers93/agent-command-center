@@ -262,8 +262,9 @@ async function runTurn(run: Run, prompt: string, references: string[] = []) {
   for (const id of references) log(run, 'reference', id);
   update(run);
   try {
-    const executable = await findCli(run.agent);
-    if (!executable) throw new Error(`Install the ${run.agent} CLI and make it available on PATH.`);
+    const cli = run.geminiBackend === 'antigravity' ? 'agy' : run.agent;
+    const executable = await findCli(cli);
+    if (!executable) throw new Error(`Install the ${cli} CLI and make it available on PATH.`);
     const titleHint = !run.titleSource
       ? ' Give this session a concise, descriptive name. Put it on a separate line as SESSION_TITLE: followed by the title, before NEEDS_INPUT if present.'
       : '';
@@ -704,6 +705,7 @@ async function startSession(input: z.infer<typeof sessionInput>, repository?: z.
     const run: Run = {
       id, projectId: project.id, agent: input.agent, model: input.model || undefined, title: input.task.split('\n')[0].slice(0, 90), task: input.task,
       status: 'running', updated: Date.now(), created: Date.now(), worktree, base, sessionId: null, mcps, queued: null,
+      geminiBackend: input.agent === 'gemini' ? providers.gemini.backend : undefined,
       jiraIssue: repository?.jiraIssueUrl ? jiraIssueLink(repository.jiraIssueUrl) ?? undefined : undefined,
       workspaceMode: repository?.workspaceMode, allowGitWrites: repository?.allowGitWrites || undefined,
     };

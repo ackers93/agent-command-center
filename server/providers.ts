@@ -16,7 +16,7 @@ providerEnv.PATH = [process.env.PATH, fileURLToPath(new URL('../.local/providers
 providerEnv.NO_COLOR = '1';
 providerEnv.GIT_TERMINAL_PROMPT = '0';
 
-export async function findCli(agent: Agent): Promise<string | undefined> {
+export async function findCli(agent: Agent | 'agy'): Promise<string | undefined> {
   for (const directory of providerEnv.PATH!.split(delimiter).filter(Boolean)) {
     const path = join(directory, agent);
     try { await access(path, constants.X_OK); return path; } catch { /* continue on PATH */ }
@@ -24,16 +24,30 @@ export async function findCli(agent: Agent): Promise<string | undefined> {
 }
 
 export async function providerStatus(agent: Agent) {
+  let antigravityStatus: { installed: true; auth: 'sign-in-required' | 'unknown'; backend: 'antigravity' } | undefined;
+  if (agent === 'gemini') {
+    const agy = await findCli('agy');
+    if (agy) {
+      const backend = 'antigravity' as const;
+      try {
+        await execute(agy, ['login', '--status'], { env: signedInEnv(), timeout: 7000 });
+        return { installed: true, auth: 'signed-in' as const, backend };
+      } catch (error) {
+        antigravityStatus = { installed: true, auth: (error as { code?: number }).code === 1 ? 'sign-in-required' : 'unknown', backend };
+      }
+    }
+  }
   const path = await findCli(agent);
-  if (!path) return { installed: false, auth: 'unknown' as const };
+  if (!path) return antigravityStatus ?? { installed: false, auth: 'unknown' as const };
   if (agent === 'gemini') {
     const path = join(providerEnv.GEMINI_CLI_HOME || homedir(), '.gemini', 'settings.json');
     try {
       const settings = JSON.parse(await readFile(path, 'utf8')) as { security?: { auth?: { selectedType?: string } }; selectedAuthType?: string };
       const selected = settings.security?.auth?.selectedType ?? settings.selectedAuthType;
-      return { installed: true, auth: selected === 'oauth-personal' ? 'unknown' as const : 'sign-in-required' as const };
+      if (selected === 'oauth-personal') return { installed: true, auth: 'unknown' as const };
+      return antigravityStatus ?? { installed: true, auth: 'sign-in-required' as const };
     } catch (error) {
-      return { installed: true, auth: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'sign-in-required' as const : 'unknown' as const };
+      return antigravityStatus ?? { installed: true, auth: (error as NodeJS.ErrnoException).code === 'ENOENT' ? 'sign-in-required' as const : 'unknown' as const };
     }
   }
   try {
@@ -111,6 +125,7 @@ export function invocation(run: Run, prompt: string, referencePaths: string[] = 
     return { args, env };
   }
 
+  if (run.geminiBackend === 'antigravity') return { args: ['acp'], env };
   return { args: ['--acp', '--approval-mode', 'auto_edit',
     '--allowed-mcp-server-names', run.mcps.map(server => server.name).join(',') || 'agent-village-no-servers'], env };
 }

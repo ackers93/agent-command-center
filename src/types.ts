@@ -10,6 +10,7 @@ export type Project = { id: string; name: string; path: string; historyOnly?: bo
 export type Mcp = { id: string; name: string; url: string; tokenEnv: string };
 export type Run = {
   id: string; projectId: string; agent: Agent; title: string; task: string;
+  geminiBackend?: 'antigravity';
   status: Status; updated: number; created: number; base: string | null; worktree: string;
   chatCwd?: string;
   workspaceMode?: 'local' | 'worktree';
@@ -46,7 +47,7 @@ export type State = {
   nativeTurns?: Record<string, NativeTurn>;
   nativeReviews: NativeReview[];
   trash: TrashItem[];
-  providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown' }>;
+  providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown'; backend?: 'antigravity' }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };
 export type NativeReview = { id: string; sessionId: string; at: number; files: number; reviewedAt?: number };
