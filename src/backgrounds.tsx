@@ -1,5 +1,5 @@
 import { useEffect, useState } from 'react';
-import type { CSSProperties } from 'react';
+import type { CSSProperties, ReactNode } from 'react';
 import { Image } from 'lucide-react';
 
 const scenes = [
@@ -43,7 +43,7 @@ function initialRotation(): Rotation {
   return { index: 0, nextAt: now + hour };
 }
 
-export function Backgrounds() {
+export function Backgrounds({ children }: { children: ReactNode }) {
   const [rotation, setRotation] = useState(initialRotation);
   const scene = scenes[rotation.index];
 
@@ -72,16 +72,19 @@ export function Backgrounds() {
       '--scene-portrait': `url('/${scene.portrait}')`,
       '--scene-position': scene.position,
     } as CSSProperties} />
-    <label className="background-picker" title="The background changes every hour">
-      <span className="sr-only">Background</span>
-      <span className="background-name" aria-hidden="true"><Image size={15} />{scene.name}</span>
-      <span className="background-slider" style={{ '--scene-progress': `${rotation.index / (scenes.length - 1) * 100}%` } as CSSProperties}>
-        <span className="background-stops" aria-hidden="true">
-          {scenes.map(({ name }, index) => <span key={name} className={index < rotation.index ? 'passed' : undefined} />)}
+    <div className="dashboard-tools">
+      {children}
+      <label className="background-picker" title="The background changes every hour">
+        <span className="sr-only">Background</span>
+        <span className="background-name" aria-hidden="true"><Image size={15} />{scene.name}</span>
+        <span className="background-slider" style={{ '--scene-progress': `${rotation.index / (scenes.length - 1) * 100}%` } as CSSProperties}>
+          <span className="background-stops" aria-hidden="true">
+            {scenes.map(({ name }, index) => <span key={name} className={index < rotation.index ? 'passed' : undefined} />)}
+          </span>
+          <input type="range" min={0} max={scenes.length - 1} step={1} value={rotation.index} aria-valuetext={scene.name}
+            onChange={event => setRotation({ index: event.currentTarget.valueAsNumber, nextAt: Date.now() + hour })} />
         </span>
-        <input type="range" min={0} max={scenes.length - 1} step={1} value={rotation.index} aria-valuetext={scene.name}
-          onChange={event => setRotation({ index: event.currentTarget.valueAsNumber, nextAt: Date.now() + hour })} />
-      </span>
-    </label>
+      </label>
+    </div>
   </>;
 }

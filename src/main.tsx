@@ -98,6 +98,22 @@ function AgentIcon({ agent, small = false }: { agent: Agent; small?: boolean }) 
   </span>;
 }
 
+function RunningAgents({ sessions, nativeTurns }: { sessions: ProjectSession[]; nativeTurns: State['nativeTurns'] }) {
+  const counts: Record<Agent, number> = { claude: 0, codex: 0, gemini: 0 };
+  for (const session of sessions) {
+    const status = isNativeSession(session) ? nativeTurns?.[session.id]?.status : session.status;
+    if (status === 'running') counts[session.agent]++;
+  }
+
+  return <div className="running-agents" role="status" aria-label="Running agents">
+    {agents.map(agent => <span key={agent} className="running-agent" data-running={counts[agent] > 0}
+      title={`${names[agent]}: ${counts[agent]} running`}>
+      <img className="agent-logo" src={`/agent-icons/${agent}.png`} alt="" width={32} height={32} />
+      <span className="sr-only">{names[agent]} </span>{counts[agent]}
+    </span>)}
+  </div>;
+}
+
 function StatusChip({ status, label = statuses[status] }: { status: Status; label?: string }) {
   return <span className={`status-chip ${status}`}><i />{label}</span>;
 }
@@ -1395,7 +1411,7 @@ function App() {
         <button className="primary new-run" disabled={!data} onClick={() => newSession('run')}><Plus size={19} /> New run</button>
       </div>
     </header>
-    <Backgrounds />
+    <Backgrounds>{data && <RunningAgents sessions={projectSessions} nativeTurns={data.nativeTurns} />}</Backgrounds>
     <main className={page === 'overview' ? 'main-overview' : 'main-subpage'}>
       <div className={page === 'overview' ? 'content overview-content' : 'content subpage-content'}>
         {loadError && <p role="alert" className="error page-error">{loadError} <button onClick={() => void refresh()}>Retry</button></p>}
