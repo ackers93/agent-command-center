@@ -1435,6 +1435,15 @@ function App() {
                   refresh={refresh} loading={data.nativeSessionsLoading} filters={page !== 'overview' ? projectFilters : undefined}
                   setFilters={setProjectFilters} />
               </section>
+              {page === 'overview' && <section className="panel inbox-panel" aria-label="Inbox">
+                <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}</div>
+                  {inboxEntries.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
+                </div>
+                <div className="inbox-body"><InboxRows entries={inboxEntries.slice(0, 4)} open={openInboxEntry} projects={data.projects} compact /></div>
+                {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openInboxEntry(readyForReview, true)}>
+                  <GitPullRequest size={18} /> Review diff <ChevronRight size={17} />
+                </button></div>}
+              </section>}
               <div className="session-panels" aria-label="Agent panels">
                 {visiblePanels.map(({ session, tab, collapsed = false }) => {
                   const native = isNativeSession(session);
@@ -1482,15 +1491,6 @@ function App() {
                   </div>
                 </section>}
               </div>
-              {page === 'overview' && <section className="panel inbox-panel" aria-label="Inbox">
-                <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}</div>
-                  {inboxEntries.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
-                </div>
-                <div className="inbox-body"><InboxRows entries={inboxEntries.slice(0, 4)} open={openInboxEntry} projects={data.projects} compact /></div>
-                {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openInboxEntry(readyForReview, true)}>
-                  <GitPullRequest size={18} /> Review diff <ChevronRight size={17} />
-                </button></div>}
-              </section>}
             </div>
           </> : data && page === 'inbox' ? <>
             <div className="page-heading"><div><h1>Inbox</h1><p>Answer questions, investigate failures, and review results.</p></div></div>
