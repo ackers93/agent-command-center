@@ -2,6 +2,7 @@ import { getSessionMessages } from '@anthropic-ai/claude-agent-sdk';
 import type { NativeConversation, NativeSession } from '../src/types.ts';
 import { withCodexServer } from './codex-rpc.ts';
 import type { chatImageStore } from './chat-images.ts';
+import { geminiMessages } from './gemini-history.ts';
 
 type Message = NativeConversation['messages'][number];
 type ContentBlock = { type?: string; text?: string; path?: string };
@@ -50,6 +51,10 @@ async function codexMessages(turns: CodexTurn[], sessionId: string, images: Retu
 
 export async function readNativeConversation(session: NativeSession, before: string | undefined,
   images: ReturnType<typeof chatImageStore>): Promise<NativeConversation> {
+  if (session.agent === 'gemini') {
+    const result = page(await geminiMessages(session), before);
+    return { messages: result.items, older: result.older };
+  }
   if (session.agent === 'claude') {
     const transcript = await getSessionMessages(session.sessionId);
     const messages = transcript.flatMap<Message>(entry => {

@@ -187,7 +187,8 @@ function ProjectSessions({ projects, sessions, workspaceRoot, selected, open, op
       </button>
       <button className="icon-button open-above" type="button" title="Open in a panel above"
         aria-label={`Open ${run.title} in a panel above`} onClick={() => openAbove(run)}><SquarePlus size={15} /></button>
-      <button className="icon-button" type="button" title="Rename session" aria-label={`Rename ${run.title}`} onClick={() => setRenameRun(run)}>
+      <button className="icon-button" type="button" title={native && run.agent === 'gemini' ? 'Rename in the original CLI' : 'Rename session'}
+        disabled={native && run.agent === 'gemini'} aria-label={`Rename ${run.title}`} onClick={() => setRenameRun(run)}>
         <Pencil size={14} />
       </button>
       <button className="icon-button trash-action" type="button" title="Move chat to Trash" aria-label={`Move chat ${run.title} to Trash`}
@@ -760,9 +761,10 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   const timeline = useRef<HTMLDivElement>(null);
   const scrollToLatest = useRef(false);
   const followLive = useRef(true);
-  const label = session.agent === 'claude' ? 'Claude Code' : 'Codex';
+  const label = session.agent === 'claude' ? 'Claude Code' : names[session.agent];
   const quote = (text: string) => "'" + text.replaceAll("'", "'\\''") + "'";
-  const resume = session.agent === 'claude' ? 'claude --resume ' : 'codex resume ';
+  const resume = session.agent === 'claude' ? 'claude --resume ' : session.agent === 'codex' ? 'codex resume '
+    : quote(session.resumeExecutable ?? (session.geminiBackend === 'antigravity' ? 'agy' : 'gemini')) + ' --resume ';
   const nativePath = '/native-sessions/' + encodeURIComponent(session.id);
   const path = nativePath + '/messages';
   const currentTurn = accepted && activeTurn?.id === accepted.previousId ? accepted.turn : activeTurn;
@@ -1382,10 +1384,12 @@ function App() {
 
   return <div className="app">
     <header className="topbar">
-      <nav aria-label="Main navigation">{nav.map(({ id, label, icon: Icon }) => <button key={id}
-        className={page === id ? 'current' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
-        <Icon size={18} /><span>{label}</span>{id === 'inbox' && inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}
-      </button>)}</nav>
+      <nav aria-label="Main navigation">
+        {nav.map(({ id, label, icon: Icon }) => <button key={id}
+          className={page === id ? 'current' : ''} aria-current={page === id ? 'page' : undefined} onClick={() => go(id)}>
+          <Icon size={18} /><span>{label}</span>{id === 'inbox' && inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}
+        </button>)}
+      </nav>
       <div className="new-session-actions">
         <button className="secondary new-chat" disabled={!data} onClick={() => newSession('chat')}><MessageSquare size={17} /> New chat</button>
         <button className="primary new-run" disabled={!data} onClick={() => newSession('run')}><Plus size={19} /> New run</button>

@@ -3,6 +3,8 @@ import { createInterface } from 'node:readline';
 import type { Run } from '../src/types.ts';
 import type { AgentEvent } from './providers.ts';
 
+export const geminiInitialize = { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agent-village', version: '0.1.0' } };
+
 type Message = {
   id?: number | string;
   method?: string;
@@ -16,7 +18,7 @@ type Message = {
 
 export function runGemini(
   child: ChildProcess,
-  run: Run,
+  run: Pick<Run, 'sessionId' | 'mcps' | 'worktree' | 'chatCwd' | 'geminiBackend'>,
   prompt: string,
   env: NodeJS.ProcessEnv,
   emit: (event: AgentEvent) => void,
@@ -94,6 +96,11 @@ export function runGemini(
         complete();
         return;
       }
+      if (run.sessionId && sessionId !== run.sessionId) {
+        emit({ kind: 'system', text: 'Gemini did not resume the original session.', failed: true });
+        complete();
+        return;
+      }
       emit({ sessionId });
       if (run.geminiBackend === 'antigravity' && message.result?.modes?.availableModes?.some(mode => mode.id === 'accept-edits')) {
         send({ id: 4, method: 'session/set_mode', params: { sessionId, modeId: 'accept-edits' } });
@@ -108,6 +115,6 @@ export function runGemini(
       complete();
     }
   });
-  send({ id: 1, method: 'initialize', params: { protocolVersion: 1, clientCapabilities: {}, clientInfo: { name: 'agent-village', version: '0.1.0' } } });
+  send({ id: 1, method: 'initialize', params: geminiInitialize });
   return (sessionId: string) => send({ method: 'session/cancel', params: { sessionId } });
 }

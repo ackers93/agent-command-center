@@ -83,10 +83,12 @@ or chat count and filter by folder type or agent.
 Use the trash icon beside a project or chat to remove it from the dashboard.
 Projects and chats can be restored from **Trash**. This keeps local files and
 the agent's original conversation on your Mac.
-Search by project name or chat title, then select a Claude Code or Codex chat
-marked **Native** to read its saved prompts and replies. **Load older messages**
+Search by project name or chat title, then select a Claude Code, Codex, or
+Gemini chat marked **Native** to read its saved prompts and replies. **Load older messages**
 pages back through the conversation. **Session details** contains the working
 folder and a command to resume the chat in its original agent.
+Gemini history comes from Antigravity CLI and Gemini CLI sessions with an
+available working folder. A follow-up uses the CLI that originally saved the chat.
 
 Use **Send** to continue an open native chat in its original working folder.
 The dashboard uses the installed agent and its existing sign-in, and the reply
@@ -115,7 +117,8 @@ diffs. **Edits saved by the agent** shows available patches from earlier Codex
 turns and text replacements recorded in Claude Code. The worktree capture
 includes edits made by other apps during the same follow-up.
 
-Use the pencil beside a session to rename it. For linked Claude Code and Codex sessions, the
+Use the pencil beside a session to rename it. Rename native Gemini chats in
+their original CLI. For linked Claude Code and Codex sessions, the
 dashboard also saves the name in the agent's native session. Renames made in
 either agent appear in the dashboard while it is open. Gemini can send title
 updates while its session is connected.

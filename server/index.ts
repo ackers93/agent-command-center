@@ -12,7 +12,7 @@ import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
 import { agents, canBulkArchive, supportsModelSelection, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type SessionWorkspace, type State, type TrashItem } from '../src/types.ts';
-import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, type AgentEvent } from './providers.ts';
+import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, signedInEnv, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
@@ -869,7 +869,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     if (!(await stat(session.cwd).catch(() => undefined))?.isDirectory()) {
       throw new AppError(409, 'The original working folder is unavailable.');
     }
-    const executable = await findCli(session.agent);
+    const executable = await findCli(session.geminiBackend === 'antigravity' ? 'agy' : session.agent);
     if (!executable) throw new AppError(503, 'Install the original agent’s CLI before continuing this chat.');
     const snapshot = await snapshotNativeWorktree(session.cwd).catch(() => undefined);
     const turn: NativeTurn = { id: randomUUID(), status: 'running' };
@@ -943,6 +943,26 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
           inspect(error instanceof Error ? error.message : undefined);
           return finish(true, error instanceof CodexChatInUse ? error : undefined);
         });
+    } else if (session.agent === 'gemini') {
+      const env = signedInEnv();
+      const args = session.geminiBackend === 'antigravity' ? ['acp']
+        : ['--acp', '--approval-mode', 'auto_edit', '--allowed-mcp-server-names', 'agent-village-no-servers'];
+      const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
+      let completed = false;
+      let failed = false;
+      const cancel = runGemini(child, { sessionId: session.sessionId, worktree: session.cwd, geminiBackend: session.geminiBackend, mcps: [] },
+        request, env, event => {
+          failed ||= !!event.failed;
+          permissionDenied ||= !!event.attention;
+          if (event.sessionId) output.activity('Working…');
+          if (event.kind === 'agent' && event.text) output.text('reply', event.text);
+          if (event.kind === 'tool') output.activity('Using a tool…');
+          if (event.kind === 'system') inspect(event.text);
+        }, () => { completed = true; });
+      attach(child, () => cancel(session.sessionId));
+      createInterface({ input: child.stderr }).on('line', inspect);
+      child.on('error', () => { failed = true; });
+      child.once('close', () => void finish(failed || !completed));
     } else {
       const { args, env } = nativeClaudeResume(session.sessionId, model);
       const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
@@ -997,7 +1017,7 @@ app.get('/api/native-sessions/:id/messages', async (req, reply) => {
   const { before } = z.object({ before: z.string().min(1).max(4096).optional() }).parse(req.query);
   if (!catalogLoaded) await syncNativeCatalog();
   const session = getNativeSession(id);
-  const offset = session.agent === 'claude' ? before : before?.startsWith('legacy:') ? before.slice(7) : undefined;
+  const offset = session.agent !== 'codex' ? before : before?.startsWith('legacy:') ? before.slice(7) : undefined;
   if (offset !== undefined && !/^[1-9]\d{0,8}$/.test(offset)) {
     throw new AppError(400, 'Invalid message page.');
   }
@@ -1014,6 +1034,7 @@ app.patch('/api/native-sessions/:id', async req => {
   const { title: name } = z.object({ title: z.string().trim().min(1).max(100) }).parse(req.body);
   const title = name.replace(/\s+/g, ' ');
   const session = getNativeSession(id);
+  if (session.agent === 'gemini') throw new AppError(409, 'Rename this chat in its original CLI.');
   if (renaming.has(id)) throw new AppError(409, 'A rename is already in progress for this session.');
   renaming.add(id);
   try {

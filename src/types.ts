@@ -23,7 +23,7 @@ export type Run = {
 };
 export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system' | 'image' | 'reference'; text: string; at: number };
 export type NativeSession = {
-  id: string; projectId: string; agent: 'claude' | 'codex'; sessionId: string;
+  id: string; projectId: string; agent: Agent; sessionId: string; geminiBackend?: 'antigravity'; resumeExecutable?: string;
   title: string; cwd: string; updated: number; archivedAt?: number; source: 'native';
 };
 export type NativeConversation = {

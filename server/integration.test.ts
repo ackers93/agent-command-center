@@ -258,12 +258,57 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     }) + '\n');
     await writeFile(join(directory, '.gemini', 'settings.json'), JSON.stringify({ security: { auth: { selectedType: 'oauth-personal' } } }));
     for (const name of ['claude', 'codex', 'gemini']) await writeFile(join(bin, name), fixture, { mode: 0o700 });
-    await writeFile(join(bin, 'agy'), '#!/bin/sh\nexit 1\n', { mode: 0o700 });
+    const agyId = '4d9bda46-59f1-45a2-91a3-5a72852e6ffe';
+    const legacyGeminiId = '383d47f1-f72e-41dd-b31b-578422d913a4';
+    await writeFile(join(bin, 'agy'), `#!/usr/bin/env node
+if (process.argv[2] !== 'acp') process.exit(1);
+const fs = require('node:fs');
+const cwd = process.env.VILLAGE_NATIVE_CHECKOUT;
+const sessionId = '${agyId}';
+const file = require('node:path').join(process.env.CODEX_HOME, 'agy-followup');
+const write = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }));
+const replay = (sessionUpdate, text) => write({ method: 'session/update', params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } } });
+require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
+  const { id, method, params } = JSON.parse(line);
+  const respond = result => write({ id, result });
+  if (method === 'initialize') return respond({ protocolVersion: 1 });
+  if (method === 'session/list') return respond(params.cursor
+    ? { sessions: [{ sessionId, cwd, title: 'Outside Antigravity', updatedAt: '2026-01-02T00:00:00Z' }] }
+    : { sessions: [], nextCursor: 'second' });
+  if (params.sessionId !== sessionId) throw Error('Must resume the external Antigravity session');
+  if (method === 'session/load') {
+    if (params.cwd !== cwd) throw Error('Must resume in the original workspace');
+    replay('user_message_chunk', 'An earlier question');
+    replay('agent_message_chunk', 'An earlier reply');
+    if (fs.existsSync(file)) {
+      replay('user_message_chunk', fs.readFileSync(file, 'utf8'));
+      replay('agent_message_chunk', 'Resumed Antigravity reply');
+    }
+    return respond({ modes: { availableModes: [{ id: 'accept-edits' }] } });
+  }
+  if (method === 'session/set_mode') return respond({});
+  if (method === 'session/prompt') {
+    fs.writeFileSync(file, params.prompt[0].text);
+    replay('agent_message_chunk', 'Resumed Antigravity reply');
+    return respond({ stopReason: 'end_turn' });
+  }
+  throw Error('Unexpected Antigravity method');
+});
+`, { mode: 0o700 });
     await execute('git', ['init', project]);
     await writeFile(join(project, 'README.md'), 'original\n');
     await execute('git', ['-C', project, 'add', 'README.md']);
     await execute('git', ['-C', project, '-c', 'user.name=Test', '-c', 'user.email=test@example.com', 'commit', '-m', 'Initial']);
     await execute('git', ['-C', project, 'worktree', 'add', '--detach', nativeCheckout, 'HEAD']);
+    const geminiWorkspace = join(directory, '.gemini', 'tmp', 'fixture');
+    await mkdir(join(geminiWorkspace, 'chats'), { recursive: true });
+    await writeFile(join(geminiWorkspace, '.project_root'), nativeCheckout);
+    await writeFile(join(geminiWorkspace, 'chats', 'session-fixture.jsonl'), [
+      { sessionId: legacyGeminiId, startTime: '2026-01-01T00:00:00Z' },
+      { id: 'prompt', type: 'user', content: [{ text: 'Outside Gemini CLI' }] },
+      { id: 'reply', type: 'gemini', content: [] },
+      { $patch: { id: 'reply', content: [{ text: 'An earlier Gemini CLI reply' }] } },
+    ].map(entry => JSON.stringify(entry)).join('\n'));
     await writeFile(join(nativeCheckout, 'README.md'), 'original\nPre-existing edit\n');
     await writeFile(join(nativeCheckout, 'already-staged.txt'), 'already staged\n');
     await execute('git', ['-C', nativeCheckout, 'add', 'already-staged.txt']);
@@ -367,6 +412,20 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     ] });
     assert.deepEqual((await conversation(outsideCodex.id, codexPage.older)).messages.map(message => message.text), ['Older question', 'Older answer']);
     const nativePath = (id: string) => '/native-sessions/' + encodeURIComponent(id);
+    const agy = listing.nativeSessions.find(session => session.sessionId === agyId);
+    const legacyGemini = listing.nativeSessions.find(session => session.sessionId === legacyGeminiId);
+    assert.equal(agy?.title, 'Outside Antigravity');
+    assert.equal(legacyGemini?.title, 'Outside Gemini CLI');
+    assert.deepEqual((await conversation(legacyGemini!.id)).messages.map(message => message.text),
+      ['Outside Gemini CLI', 'An earlier Gemini CLI reply']);
+    assert.deepEqual((await conversation(agy!.id)).messages.map(message => message.text), ['An earlier question', 'An earlier reply']);
+    const agyTurn = await request<NativeTurn>(nativePath(agy!.id) + '/follow-up', { prompt: 'Continue the existing chat' });
+    await eventually(async () => {
+      const turn = (await state()).nativeTurns?.[agy!.id];
+      return turn?.id === agyTurn.id && turn.status !== 'running' ? turn : undefined;
+    }).then(turn => assert.equal(turn.status, 'completed', turn.error));
+    assert.deepEqual((await conversation(agy!.id)).messages.map(message => message.text),
+      ['An earlier question', 'An earlier reply', 'Continue the existing chat', 'Resumed Antigravity reply']);
     const nativeWorkspace = nativePath('claude:' + externalClaude) + '/workspace';
     const nativeWorktree = await realpath(nativeCheckout);
     const nativeHead = (await execute('git', ['-C', nativeCheckout, 'rev-parse', '--short', 'HEAD'])).stdout.trim();
@@ -496,7 +555,7 @@ test('reviews and resumes native chats and manages isolated runs for all agents'
     const listingAfterRuns = await state();
     const saved = listingAfterRuns.projects.filter(project => !project.historyOnly);
     assert.equal(saved.length, 1);
-    assert.equal(listingAfterRuns.nativeSessions.length, 3);
+    assert.equal(listingAfterRuns.nativeSessions.length, 5);
     assert.ok(listingAfterRuns.nativeSessions.filter(session => session.sessionId !== folderChat).every(session => session.projectId === saved[0].id));
     assert.ok(listingAfterRuns.nativeSessions.every(session => session.sessionId !== '6f302892-8cbe-4c7a-9d26-ae26a2984cf7'));
     const registered = await request<{ id: string }>('/projects', { path: project });

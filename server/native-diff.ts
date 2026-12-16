@@ -66,6 +66,7 @@ type FileEdit = { path?: string; diff?: string; kind?: { type?: string; move_pat
 type RecordedTurn = { items: { type: string; status?: string; changes?: FileEdit[] }[] };
 
 export async function recordedNativeDiff(session: NativeSession): Promise<Diff> {
+  if (session.agent === 'gemini') return { status: '', patch: '', truncated: false };
   let edits: FileEdit[];
   if (session.agent === 'codex') {
     edits = await withCodexServer(async request => {

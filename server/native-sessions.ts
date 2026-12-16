@@ -8,6 +8,7 @@ import type { NativeSession, Project, Run } from '../src/types.ts';
 import { withCodexServer } from './codex-rpc.ts';
 import { codexNames } from './native-titles.ts';
 import { execute, providerEnv } from './providers.ts';
+import { antigravitySessions, legacyGeminiSessions } from './gemini-history.ts';
 
 type Session = Omit<NativeSession, 'id' | 'projectId' | 'source'>;
 type SessionFolder = { path: string; main: string; historyOnly?: boolean };
@@ -109,9 +110,15 @@ async function findCheckout(cwd: string) {
 }
 
 export async function loadNativeCatalog(previous: CatalogEntry[] = []): Promise<CatalogEntry[]> {
-  const results = await Promise.allSettled([claudeSessions(), codexSessions()]);
+  const sources = [
+    { load: claudeSessions, matches: (session: Session) => session.agent === 'claude' },
+    { load: codexSessions, matches: (session: Session) => session.agent === 'codex' },
+    { load: antigravitySessions, matches: (session: Session) => session.geminiBackend === 'antigravity' },
+    { load: legacyGeminiSessions, matches: (session: Session) => session.agent === 'gemini' && !session.geminiBackend },
+  ];
+  const results = await Promise.allSettled(sources.map(source => source.load()));
   const sessions = results.flatMap((result, index) => result.status === 'fulfilled'
-    ? result.value : previous.filter(entry => entry.session.agent === (index === 0 ? 'claude' : 'codex')).map(entry => entry.session));
+    ? result.value : previous.filter(entry => sources[index].matches(entry.session)).map(entry => entry.session));
   const folders = [...new Set(sessions.map(session => session.cwd))];
   const resolved = new Map<string, SessionFolder>();
   for (let offset = 0; offset < folders.length; offset += 12) {
