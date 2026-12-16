@@ -2,7 +2,7 @@ import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import { z } from 'zod';
 import { execute, providerEnv } from './providers.ts';
-import type { JiraIssueDraft, JiraTicketSummary } from '../src/types.ts';
+import type { JiraAssignedTicket, JiraIssueDraft, JiraTicketSummary } from '../src/types.ts';
 
 const siteHost = /^[a-z\d](?:[a-z\d-]*[a-z\d])?\.atlassian\.net$/i;
 const issueKey = /^[A-Z][A-Z\d_]{0,49}-[1-9]\d{0,14}$/i;
@@ -77,6 +77,7 @@ const issueSchema = z.object({
   fields: z.object({ summary: z.string(), description: z.unknown() }).catchall(z.unknown()),
   names: z.record(z.string(), z.string()).optional(),
 });
+const projectField = z.object({ key: z.string(), name: z.string() });
 
 type AdfNode = { type?: string; text?: string; attrs?: Record<string, unknown>; content?: unknown[] };
 
@@ -165,7 +166,11 @@ function issueDraft(raw: unknown, origin: string, acceptanceField?: string): Jir
     description && `Description\n${excerpt(description, criteria ? 10_000 : 13_000)}`,
     criteria && `Acceptance criteria\n${excerpt(criteria, 4_000)}`,
   ].filter(Boolean).join('\n\n');
-  return { key: canonical, url, title, task };
+  return { key: canonical, url, title, task, description: description ? excerpt(description, 13_000) : undefined,
+    acceptanceCriteria: criteria ? excerpt(criteria, 4_000) : undefined,
+    project: projectField.safeParse(fields.project).data,
+    updated: typeof fields.updated === 'string' ? fields.updated : undefined,
+    dueDate: typeof fields.duedate === 'string' ? fields.duedate : undefined };
 }
 
 const ticketList = z.array(z.object({
@@ -182,8 +187,10 @@ function ticketSummaries(raw: unknown, site: string): JiraTicketSummary[] {
   }));
 }
 
-async function acli(args: string[]) {
-  return execute('acli', ['jira', ...args], { env: providerEnv, timeout: 15_000, maxBuffer: 4_000_000 });
+async function acli(args: string[], paginated = false) {
+  return execute('acli', ['jira', ...args], {
+    env: providerEnv, timeout: paginated ? 90_000 : 15_000, maxBuffer: paginated ? 32_000_000 : 4_000_000,
+  });
 }
 
 async function acliSite() {
@@ -194,8 +201,8 @@ async function acliSite() {
   } catch { return undefined; }
 }
 
-async function acliJson(args: string[]): Promise<unknown> {
-  try { return JSON.parse((await acli(['workitem', ...args, '--json'])).stdout); }
+async function acliJson(args: string[], paginated = false): Promise<unknown> {
+  try { return JSON.parse((await acli(['workitem', ...args, '--json'], paginated)).stdout); }
   catch (error) {
     const failure = error as { stderr?: string; killed?: boolean };
     if (failure.killed) throw new JiraIntakeError(502, 'Atlassian CLI timed out. Try again shortly.');
@@ -247,4 +254,65 @@ export async function listJiraIssues(data: string, scope: 'assigned' | 'recent')
   endpoint.search = new URLSearchParams({ jql, fields: 'summary,status', maxResults: '20' }).toString();
   const result = z.object({ issues: z.unknown() }).safeParse(await jiraRequest(endpoint, connection.settings, fetch));
   return ticketSummaries(result.success ? result.data.issues : null, connection.site);
+}
+
+const assignedJql = 'assignee = currentUser() ORDER BY updated DESC, key ASC';
+const assignedFields = 'summary,status,priority,issuetype,project,updated,duedate';
+const namedField = z.object({ name: z.string() }).nullish();
+const assignedTicketList = z.array(z.object({
+  key: z.string().regex(issueKey),
+  fields: z.object({
+    summary: z.string(),
+    status: z.object({ name: z.string(), statusCategory: z.object({ key: z.string() }).nullish() }).nullish(),
+    priority: namedField,
+    issuetype: namedField,
+    project: projectField.nullish(),
+    updated: z.string().nullish(),
+    duedate: z.string().nullish(),
+  }),
+}));
+
+function assignedTickets(raw: unknown, site: string): JiraAssignedTicket[] {
+  const parsed = assignedTicketList.safeParse(raw);
+  if (!parsed.success) throw new JiraIntakeError(502, 'Jira returned an unexpected assigned ticket list.');
+  return parsed.data.map(({ key, fields }) => {
+    const canonical = key.toUpperCase();
+    const category = fields.status?.statusCategory?.key;
+    return {
+      key: canonical, url: `https://${site.toLowerCase()}/browse/${canonical}`, title: fields.summary,
+      status: fields.status?.name,
+      statusCategory: category === 'new' || category === 'indeterminate' || category === 'done' ? category : undefined,
+      priority: fields.priority?.name, issueType: fields.issuetype?.name, project: fields.project ?? undefined,
+      updated: fields.updated ?? undefined, dueDate: fields.duedate ?? undefined,
+    };
+  });
+}
+
+export async function loadAssignedJiraIssues(settings: Settings, request: typeof fetch = fetch): Promise<JiraAssignedTicket[]> {
+  const endpoint = jiraEndpoint(settings, 'search/jql');
+  endpoint.search = new URLSearchParams({ jql: assignedJql, fields: assignedFields, maxResults: '100' }).toString();
+  const pageSchema = z.object({ issues: z.unknown(), nextPageToken: z.string().min(1).optional(), isLast: z.boolean().optional() });
+  const seenTokens = new Set<string>();
+  const tickets = new Map<string, JiraAssignedTicket>();
+  for (;;) {
+    const page = pageSchema.safeParse(await jiraRequest(endpoint, settings, request));
+    if (!page.success) throw new JiraIntakeError(502, 'Jira returned an unexpected search page.');
+    for (const ticket of assignedTickets(page.data.issues, settings.site)) {
+      if (!tickets.has(ticket.key)) tickets.set(ticket.key, ticket);
+    }
+    const { nextPageToken, isLast } = page.data;
+    if (isLast || (!nextPageToken && isLast !== false)) return [...tickets.values()];
+    if (!nextPageToken || seenTokens.has(nextPageToken)) {
+      throw new JiraIntakeError(502, 'Jira did not return the next page of assigned tickets. Try again shortly.');
+    }
+    seenTokens.add(nextPageToken);
+    endpoint.searchParams.set('nextPageToken', nextPageToken);
+  }
+}
+
+export async function listAssignedJiraIssues(data: string): Promise<JiraAssignedTicket[]> {
+  const connection = await configuredJira(data);
+  if (connection.settings) return loadAssignedJiraIssues(connection.settings);
+  const raw = await acliJson(['search', '--jql', assignedJql, '--fields', 'key,summary,status,priority,issuetype', '--paginate'], true);
+  return assignedTickets(raw, connection.site);
 }

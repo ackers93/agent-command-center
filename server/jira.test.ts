@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict';
 import { test } from 'node:test';
-import { jiraIssueLink, loadJiraIssue } from './jira.ts';
+import { jiraIssueLink, loadAssignedJiraIssues, loadJiraIssue } from './jira.ts';
 
 const settings = { site: 'team.atlassian.net', email: 'jira@example.com', token: 'fixture-token' };
 const ticket = { key: 'UI-123', url: 'https://team.atlassian.net/browse/UI-123' };
@@ -43,6 +43,33 @@ test('imports description and named acceptance criteria as an editable task', as
   assert.match(draft.task, /Description\nOpen a project\.\n- Show the issue key\./);
   assert.match(draft.task, /Acceptance criteria\nThe link opens Jira\./);
   assert.doesNotMatch(draft.task, /Do not import/);
+  assert.equal(draft.description, 'Open a project.\n- Show the issue key.');
+  assert.equal(draft.acceptanceCriteria, 'The link opens Jira.');
+});
+
+test('loads all assigned Jira pages, including done tickets, and normalizes their metadata', async () => {
+  const cursors: (string | null)[] = [];
+  const tickets = await loadAssignedJiraIssues(settings, async endpoint => {
+    const url = new URL(String(endpoint));
+    assert.equal(url.pathname, '/rest/api/3/search/jql');
+    assert.equal(url.searchParams.get('jql'), 'assignee = currentUser() ORDER BY updated DESC, key ASC');
+    assert.match(url.searchParams.get('fields') ?? '', /priority,issuetype,project,updated,duedate/);
+    const cursor = url.searchParams.get('nextPageToken');
+    cursors.push(cursor);
+    return Response.json(cursor ? { isLast: true, issues: [{ key: 'UI-124', fields: { summary: 'Done', status: null } }] }
+      : { isLast: false, nextPageToken: 'next cursor', issues: [{ key: 'UI-123', fields: {
+        summary: 'Completed work', status: { name: 'Shipped', statusCategory: { key: 'done' } }, priority: { name: 'High' },
+        issuetype: { name: 'Bug' }, project: { key: 'UI', name: 'Interface' }, updated: '2026-12-10T12:00:00.000+0000', duedate: '2026-12-16',
+      } }] });
+  });
+  assert.deepEqual(cursors, [null, 'next cursor']);
+  assert.deepEqual(tickets[0], { ...ticket, title: 'Completed work', status: 'Shipped', statusCategory: 'done',
+    priority: 'High', issueType: 'Bug', project: { key: 'UI', name: 'Interface' },
+    updated: '2026-12-10T12:00:00.000+0000', dueDate: '2026-12-16' });
+  assert.equal(tickets[1].status, undefined);
+  await assert.rejects(loadAssignedJiraIssues(settings, async () => Response.json({
+    isLast: false, nextPageToken: 'repeated', issues: [],
+  })), /next page of assigned tickets/);
 });
 
 test('uses the scoped gateway and configured field, and protects site credentials', async () => {
@@ -67,7 +94,7 @@ test('browses and imports tickets using the active Atlassian CLI site', async ()
   const { tmpdir } = await import('node:os');
   const { delimiter, join } = await import('node:path');
   const { providerEnv } = await import('./providers.ts');
-  const { importJiraIssue, listJiraIssues } = await import('./jira.ts');
+  const { importJiraIssue, listAssignedJiraIssues, listJiraIssues } = await import('./jira.ts');
   const directory = await mkdtemp(join(tmpdir(), 'village-acli-'));
   const originalPath = providerEnv.PATH;
   try {
@@ -77,7 +104,11 @@ if (product !== 'jira') process.exit(1);
 const issue = { key: 'UI-123', fields: { summary: 'Update UI', status: { name: 'Open' },
   description: 'Description from Jira', customfield_55: 'Acceptance from Jira' } };
 if (command === 'auth' && action === 'status') console.log('Site: team.atlassian.net');
-else if (command === 'workitem' && action === 'search' && args.some(x => x.includes('assignee = currentUser()'))) {
+else if (command === 'workitem' && action === 'search' && args.includes('--paginate')) {
+  if (args.includes('--limit') || args[args.indexOf('--jql') + 1] !== 'assignee = currentUser() ORDER BY updated DESC, key ASC'
+      || args[args.indexOf('--fields') + 1] !== 'key,summary,status,priority,issuetype') process.exit(1);
+  console.log(JSON.stringify([issue, { key: 'UI-124', fields: { summary: 'Completed', status: { name: 'Done', statusCategory: { key: 'done' } } } }]));
+} else if (command === 'workitem' && action === 'search' && args.some(x => x.includes('assignee = currentUser()'))) {
   console.log(JSON.stringify([issue]));
 } else if (command === 'workitem' && action === 'view' && args[0] === 'UI-123') {
   console.log(JSON.stringify(issue));
@@ -88,6 +119,8 @@ else if (command === 'workitem' && action === 'search' && args.some(x => x.inclu
     assert.deepEqual(await listJiraIssues(directory, 'assigned'), [{
       ...ticket, title: 'Update UI', status: 'Open',
     }]);
+    const assigned = await listAssignedJiraIssues(directory);
+    assert.deepEqual(assigned.map(({ key, statusCategory }) => [key, statusCategory]), [['UI-123', undefined], ['UI-124', 'done']]);
     const draft = await importJiraIssue(directory, ticket);
     assert.match(draft.task, /Description from Jira/);
     assert.match(draft.task, /Acceptance from Jira/);

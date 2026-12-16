@@ -3,7 +3,7 @@ import type { FormEvent, KeyboardEvent, ReactNode } from 'react';
 import { createRoot } from 'react-dom/client';
 import {
   Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, Clock,
-  Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
+  Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, ListTodo, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
   Send, Square, SquarePlus, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
@@ -16,8 +16,9 @@ import { ChatImage, ReferencePicker, maxReferences, uploadReferences, type Refer
 import { backgroundSmokePlan, dashboardSmokePlan, type SmokeResult } from './smoke-plan.ts';
 import { GitHubReviewPanel } from './github-review.tsx';
 import { Backgrounds } from './backgrounds.tsx';
+import { JiraAssigned } from './jira-assigned.tsx';
 
-type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke';
+type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke' | 'jira';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp';
 type ActivityTab = 'activity' | 'diff' | 'github';
 type Placement = 'replace' | 'above';
@@ -51,6 +52,7 @@ const nav = [
   { id: 'connections', label: 'MCP Connections', icon: Plug },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
   { id: 'smoke', label: 'Smoke test', icon: FlaskConical },
+  { id: 'jira', label: 'Jira', icon: ListTodo },
 ] as const;
 const statuses: Record<Status, string> = {
   running: 'Working', waiting: 'Needs input', review: 'Ready for review',
@@ -1505,7 +1507,7 @@ function App() {
                   initialTurn={selectedReview.id} refresh={refresh} />
               </section>}
             </div>
-          </> : page === 'smoke' ? <SmokePanel /> : data && page === 'trash' ? <>
+          </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
               <button className="secondary" onClick={() => go('projects')}><FolderGit2 size={16} /> Back to Projects</button></div>
             <TrashView items={data.trash ?? []} refresh={refresh} />

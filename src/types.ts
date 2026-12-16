@@ -73,6 +73,16 @@ export type GitHubReview = {
 };
 
 export type JiraIssueLink = { key: string; url: string };
-export type JiraIssueDraft = JiraIssueLink & { title: string; task: string };
+export type JiraIssueDraft = JiraIssueLink & Pick<JiraAssignedTicket, 'project' | 'updated' | 'dueDate'> & {
+  title: string; task: string; description?: string; acceptanceCriteria?: string;
+};
 
 export type JiraTicketSummary = JiraIssueLink & { title: string; status?: string };
+export type JiraAssignedTicket = JiraTicketSummary & {
+  statusCategory?: 'new' | 'indeterminate' | 'done';
+  priority?: string;
+  issueType?: string;
+  project?: { key: string; name: string };
+  updated?: string;
+  dueDate?: string;
+};

@@ -364,8 +364,10 @@ legend { margin-bottom: 5px; }
 .modal-actions { display: flex; align-items: center; justify-content: flex-end; gap: 6px; }
 
 @media (max-width: 1100px) {
-  .topbar nav { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); align-items: stretch; }
-  .topbar nav > button { flex-wrap: wrap; line-height: 1.15; white-space: normal; }
+  .topbar nav { display: grid; grid-template-columns: repeat(12, minmax(0, 1fr)); align-items: stretch; }
+  .topbar nav > button { grid-column: span 3; flex-wrap: wrap; line-height: 1.15; white-space: normal; }
+  .topbar nav > button:nth-child(-n + 4) { grid-column: span 4; }
+  .topbar nav > button:last-child { grid-column: span 2; }
   .topbar nav > button > span { min-width: 0; overflow-wrap: anywhere; }
   .agent-row { gap: 4px; padding-inline: 5px; }
   .agent-row .agent-icon { width: 23px; height: 23px; font-size: 23px; }
@@ -401,7 +403,7 @@ legend { margin-bottom: 5px; }
   .tabs button svg { display: none; }
 }
 @media (max-width: 360px) {
-  .topbar nav { grid-template-columns: minmax(0, 1.1fr) minmax(0, .9fr) minmax(0, 1fr); }
+  .topbar nav > button { padding-inline: 2px; font-size: 14px; }
 }
 @media (prefers-reduced-motion: reduce) { .spin { animation: none; } }
 
@@ -644,6 +646,42 @@ legend { margin-bottom: 5px; }
 .smoke-panel dt { font-weight: 700; }
 .smoke-panel dd { margin: 0 0 8px; }
 .smoke-panel img { display: block; width: 100%; height: auto; border-radius: 8px; }
+
+.jira-stats { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 8px; margin: 0 0 12px; }
+.jira-stats > div { padding: 8px 12px; }
+.jira-stats dt, .jira-ticket-meta dt { color: var(--muted); }
+.jira-stats dd { margin: 1px 0 0; font-size: clamp(23px, 3vw, 34px); font-weight: 700; }
+.jira-tickets { padding: 10px; }
+.jira-filters { display: grid; grid-template-columns: minmax(0, 2fr) repeat(2, minmax(0, 1fr)); gap: 8px; }
+.jira-filters label { min-width: 0; }
+.jira-filters input, .jira-filters select { width: 100%; min-width: 0; }
+.jira-result-count { margin: 0 0 8px; color: var(--muted); }
+.jira-list { display: grid; gap: 6px; list-style: none; padding: 0; margin: 0; }
+.jira-list li { min-width: 0; border: 1px solid var(--line); border-radius: 5px 2px; background: var(--plate); }
+.jira-ticket { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 5px; align-items: start; }
+.jira-ticket-toggle { display: flex; align-items: baseline; gap: 7px; width: 100%; min-height: 37px; padding: 7px 9px; border: 0; background: transparent; text-align: start; overflow-wrap: anywhere; }
+.jira-ticket-toggle:hover, .jira-ticket-toggle[aria-expanded="true"] { background: var(--inset); }
+.jira-ticket-toggle svg { align-self: flex-start; margin-top: 2px; }
+.jira-ticket-toggle[aria-expanded="false"] svg { transform: rotate(-90deg); }
+.jira-ticket-toggle strong { margin-inline-end: 4px; }
+.jira-ticket > a { display: grid; place-items: center; min-width: 36px; min-height: 36px; color: var(--ink); }
+.jira-ticket-meta { display: flex; grid-column: 1 / -1; flex-wrap: wrap; gap: 4px 14px; margin: 0; padding: 0 9px 7px; font-size: 14px; }
+.jira-ticket-meta > div { display: flex; align-items: baseline; gap: 4px; min-width: 0; overflow-wrap: anywhere; }
+.jira-ticket-meta dd { margin: 0; }
+.jira-status { padding: 0 5px; border-radius: 3px; background: var(--quiet-bg); color: var(--quiet); }
+.jira-status[data-category="indeterminate"] { background: var(--working-bg); color: var(--working); }
+.jira-status[data-category="done"] { background: var(--ready-bg); color: var(--ready); }
+.jira-ticket-details, .jira-list li > :is(.loading, .error) { margin: 0 9px 9px; }
+.jira-ticket-details { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 7px; }
+.jira-ticket-details .jira-ticket-meta { padding: 0; }
+.jira-ticket-details p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.jira-more, .jira-empty { margin-top: 8px; }
+@media (max-width: 560px) {
+  .jira-heading { align-items: flex-start; flex-wrap: wrap; }
+  .jira-stats { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jira-filters { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .jira-filters label:first-child { grid-column: 1 / -1; }
+}
 
 .github-review { overflow-wrap: anywhere; }
 .github-link-form { display: grid; gap: 8px; }

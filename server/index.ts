@@ -20,7 +20,7 @@ import { readNativeConversation } from './native-conversation.ts';
 import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from './native-stream.ts';
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
-import { importJiraIssue, jiraIssueLink, JiraIntakeError, listJiraIssues } from './jira.ts';
+import { importJiraIssue, jiraIssueLink, JiraIntakeError, listAssignedJiraIssues, listJiraIssues } from './jira.ts';
 import { githubPullRequest, GitHubReviewError, loadGitHubReview } from './github-review.ts';
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
@@ -630,9 +630,9 @@ const sessionInput = z.object({
   agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]), references: referenceSchema,
 });
 app.get('/api/jira/issues', async (req, reply) => {
-  const { scope } = z.object({ scope: z.enum(['assigned', 'recent']).default('assigned') }).parse(req.query);
+  const { scope } = z.object({ scope: z.enum(['assigned', 'recent', 'all-assigned']).default('assigned') }).parse(req.query);
   reply.header('Cache-Control', 'no-store');
-  try { return await listJiraIssues(data, scope); }
+  try { return await (scope === 'all-assigned' ? listAssignedJiraIssues(data) : listJiraIssues(data, scope)); }
   catch (error) {
     if (error instanceof JiraIntakeError) throw new AppError(error.status, error.message);
     throw error;

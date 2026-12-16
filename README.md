@@ -128,6 +128,17 @@ project's open list. Individual sessions can also be archived from their
 activity panel. Expand **Archived** to review or restore a session, including
 its worktree and diff.
 
+## Review your assigned Jira tickets
+
+Open **Jira** in the dashboard to see tickets assigned to your connected Jira
+account, including completed work. Search by key or title, or filter by project
+and status. Expand a ticket to read its description and acceptance criteria, or
+open the ticket in Jira for its full history.
+
+The dashboard uses the active Jira site from `acli jira auth status`. Sign in
+with `acli jira auth login --web`, or use the runner’s Jira Cloud API token
+configuration. **Refresh** reloads the current assignments.
+
 ## Reference Jira tickets in chat
 
 Paste a Jira ticket URL or key into your message, for example
