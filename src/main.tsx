@@ -23,7 +23,26 @@ type ActivityTab = 'activity' | 'diff' | 'github';
 type Placement = 'replace' | 'above';
 type SessionPanel = { sessionId: string; tab: ActivityTab; collapsed?: boolean };
 type SessionWorkspaceView = { panels: SessionPanel[]; activeId?: string };
+const workspaceStorageKey = 'agent-dashboard-panels';
 const sessionPanelId = (id: string) => 'session-panel-' + id;
+
+function restoreWorkspace(): SessionWorkspaceView {
+  try {
+    const saved = JSON.parse(localStorage.getItem(workspaceStorageKey) ?? 'null') as Partial<SessionWorkspaceView> | null;
+    if (!Array.isArray(saved?.panels)) return { panels: [] };
+    const panels = new Map<string, SessionPanel>();
+    for (const panel of saved.panels) {
+      if (typeof panel?.sessionId !== 'string' || !panel.sessionId || panels.has(panel.sessionId)) continue;
+      const tab = panel.tab === 'diff' || panel.tab === 'github' ? panel.tab : 'activity';
+      panels.set(panel.sessionId, { sessionId: panel.sessionId, tab, collapsed: panel.collapsed === true });
+    }
+    const activeId = typeof saved.activeId === 'string' && panels.has(saved.activeId) ? saved.activeId : undefined;
+    return { panels: [...panels.values()], activeId };
+  } catch {
+    return { panels: [] };
+  }
+}
+
 type InboxEntry = { kind: 'run'; run: Run } | { kind: 'native'; session: NativeSession; review: NativeReview };
 const nav = [
   { id: 'overview', label: 'Overview', icon: House },
@@ -1195,7 +1214,7 @@ function App() {
   const [data, setData] = useState<State>();
   const [page, setPage] = useState<Page>('overview');
   const [projectFilters, setProjectFilters] = useState(defaultFilters);
-  const [workspace, setWorkspace] = useState<SessionWorkspaceView>({ panels: [] });
+  const [workspace, setWorkspace] = useState(restoreWorkspace);
   const [inboxReviewId, setInboxReviewId] = useState<string>();
   const [attachRunId, setAttachRunId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
@@ -1208,6 +1227,11 @@ function App() {
   const refreshing = useRef(false);
   const pending = useRef(false);
   const inboxReviewBox = useRef<HTMLElement>(null);
+
+  useEffect(() => {
+    try { localStorage.setItem(workspaceStorageKey, JSON.stringify(workspace)); }
+    catch { /* Keep the layout in memory when browser storage is unavailable. */ }
+  }, [workspace]);
 
   async function refresh() {
     if (refreshing.current) { pending.current = true; return; }
