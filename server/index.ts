@@ -26,6 +26,7 @@ import { githubPullRequest, GitHubReviewError, loadGitHubPullStatus, loadGitHubR
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
 import { ApplyRunError, branchCheckouts, reviewRunPatch } from './apply-run.ts';
+import { macNotification } from './notifications.ts';
 import { chatImageStore, generatedFiles, maxUploadBytes } from './chat-images.ts';
 
 const root = dirname(dirname(fileURLToPath(import.meta.url)));
@@ -33,6 +34,7 @@ const data = resolve(process.env.VILLAGE_DATA_DIR ?? join(root, '.local'));
 const chatRoot = process.env.VILLAGE_DATA_DIR ? join(data, 'chats')
   : join(homedir(), process.platform === 'darwin' ? 'Library/Application Support' : '.local/share', 'Agent Dashboard', 'Chats');
 const port = Number(process.env.VILLAGE_PORT ?? 4317);
+const dashboardBundle = join(root, 'Agent Dashboard.app');
 const chatImages = chatImageStore(join(data, 'images'));
 const codeFolder = resolve(expandHome(defaultRepositoryPath));
 const workspaceRoot = await realpath(codeFolder).catch(() => codeFolder);
@@ -45,6 +47,7 @@ db.exec(`
   CREATE TABLE IF NOT EXISTS mcps (id TEXT PRIMARY KEY, name TEXT NOT NULL UNIQUE, url TEXT NOT NULL, tokenEnv TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS runs (id TEXT PRIMARY KEY, value TEXT NOT NULL);
   CREATE TABLE IF NOT EXISTS comparisons (id TEXT PRIMARY KEY, value TEXT NOT NULL, smoke TEXT);
+  CREATE TABLE IF NOT EXISTS settings (name TEXT PRIMARY KEY, value INTEGER NOT NULL);
   CREATE TABLE IF NOT EXISTS logs (
     id INTEGER PRIMARY KEY, run TEXT REFERENCES runs(id), kind TEXT NOT NULL, text TEXT NOT NULL, at INTEGER NOT NULL
   );
@@ -134,6 +137,38 @@ function visibleRun(id: string) {
   const project = listProjects().find(project => project.id === run.projectId);
   if (isTrashed('chat', id) || (project && isTrashed('project', project.path))) throw new AppError(404, 'Run not found.');
   return run;
+}
+
+const notificationsEnabled = () => db.prepare("SELECT value FROM settings WHERE name='notifications'").get()?.value === 1;
+function setNotificationsEnabled(enabled: boolean) {
+  db.prepare("INSERT INTO settings VALUES ('notifications', ?) ON CONFLICT(name) DO UPDATE SET value=excluded.value").run(Number(enabled));
+}
+
+function postNotification(title: string, body: string, query: Record<string, string>) {
+  const url = new URL(`http://127.0.0.1:${port}/`);
+  url.search = new URLSearchParams(query).toString();
+  return macNotification(dashboardBundle, ['post', title, body, url.href]);
+}
+
+async function notifyRunOutcome(run: Run) {
+  if (!notificationsEnabled() || shuttingDown || run.archivedAt) return;
+  const agent = names[run.agent];
+  if (run.status === 'waiting') {
+    await postNotification(`${agent} needs input`, 'Open the run to respond.', { run: run.id });
+  } else if (run.status === 'failed') {
+    await postNotification(`${agent} run failed`, 'Open the run to see its activity.', { run: run.id });
+  } else if (run.status === 'review' && run.base !== null) {
+    const tracked = await git(run.worktree, ['diff', '--quiet', '--no-ext-diff', '--no-textconv', run.base, '--'])
+      .then(() => false, error => (error as { code?: number }).code === 1);
+    const untracked = !tracked && await git(run.worktree, ['ls-files', '--others', '--exclude-standard', '-z'])
+      .then(({ stdout }) => !!stdout, () => false);
+    if ((tracked || untracked) && notificationsEnabled() && !shuttingDown) {
+      const current = visibleRun(run.id);
+      if (current.status === 'review' && !current.archivedAt) {
+        await postNotification(`${agent} diff ready for review`, 'Open the run diff in Agent Dashboard.', { run: run.id, view: 'diff' });
+      }
+    }
+  }
 }
 
 function getComparison(id: string) {
@@ -441,6 +476,7 @@ async function runTurn(run: Run, prompt: string, references: string[] = []) {
           log(latest, 'system', 'The follow-up is saved. Send it again once the agent can resume.');
         }
         update(latest);
+        void notifyRunOutcome(latest).catch(() => {});
       }
     });
   } catch (error) {
@@ -448,6 +484,7 @@ async function runTurn(run: Run, prompt: string, references: string[] = []) {
     latest.status = 'failed';
     log(latest, 'system', (error as Error).message);
     update(latest);
+    void notifyRunOutcome(latest).catch(() => {});
   } finally {
     preparing.delete(run.id);
   }
@@ -514,6 +551,31 @@ app.get('/api/state', () => {
     .map(comparison => ({ ...comparison, checking: checkingComparisons.has(comparison.id) }));
   return { ...catalog, comparisons, trash, workspaceRoot, mcps: listMcps(), providers,
     nativeSessionsLoading: !catalogLoaded, nativeTurns: Object.fromEntries(nativeTurns), nativeReviews: listNativeReviews() };
+});
+
+app.get('/api/notifications', async (_req, reply) => {
+  const permission = await macNotification(dashboardBundle, ['status']);
+  return reply.header('Cache-Control', 'no-store').send({ enabled: notificationsEnabled(), permission });
+});
+
+let changingNotifications = false;
+app.put('/api/notifications', async req => {
+  const { enabled } = z.strictObject({ enabled: z.boolean() }).parse(req.body);
+  if (changingNotifications) throw new AppError(409, 'Finish the current notification permission request first.');
+  changingNotifications = true;
+  try {
+    if (!enabled) setNotificationsEnabled(false);
+    const permission = await macNotification(dashboardBundle, [enabled ? 'authorize' : 'status']);
+    if (enabled && permission === 'allowed') setNotificationsEnabled(true);
+    return { enabled: notificationsEnabled(), permission };
+  } finally { changingNotifications = false; }
+});
+
+app.post('/api/notifications/test', async () => {
+  if (!notificationsEnabled()) throw new AppError(409, 'Turn on notifications before sending a test.');
+  const permission = await postNotification('Agent Dashboard notifications', 'Open your notification settings.', { notifications: '1' });
+  if (permission !== 'allowed') throw new AppError(409, 'macOS did not accept the notification. Check notification settings and try again.');
+  return { ok: true };
 });
 
 const trashTarget = z.object({ kind: z.enum(['project', 'chat']), id: z.string().min(1).max(4096) });
@@ -1175,13 +1237,15 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     async function finish(failed: boolean, conflict?: CodexChatInUse) {
       preparing.add(id);
       processes.delete(id);
+      let files = 0;
       if (snapshot) {
         try {
           if (!conflict) {
             live.activity = 'Capturing worktree changes…';
             const diff = await snapshot.finish();
+            files = diffFileCount(diff);
             db.prepare('INSERT INTO native_diffs (session, turn, at, value, files) VALUES (?, ?, ?, ?, ?)')
-              .run(id, turn.id, Date.now(), JSON.stringify(diff), diffFileCount(diff));
+              .run(id, turn.id, Date.now(), JSON.stringify(diff), files);
             db.prepare(`DELETE FROM native_diffs WHERE session=? AND (files=0 OR reviewed_at IS NOT NULL)
               AND turn NOT IN (SELECT turn FROM native_diffs WHERE session=? ORDER BY at DESC LIMIT 20)`).run(id, id);
           }
@@ -1199,6 +1263,13 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       }
       setTimeout(() => { if (liveTurns.get(id) === live) liveTurns.delete(id); }, 60_000).unref();
       changed();
+      if (notificationsEnabled() && !shuttingDown) {
+        if (turn.status === 'failed' && !turn.notStarted) {
+          void postNotification(`${names[session.agent]} reply failed`, 'Open the session to see its activity.', { session: id }).catch(() => {});
+        } else if (turn.status === 'completed' && files > 0) {
+          void postNotification(`${names[session.agent]} diff ready for review`, 'Open the follow-up diff in Agent Dashboard.', { review: turn.id }).catch(() => {});
+        }
+      }
       void syncNativeCatalog(true);
     }
     if (session.agent === 'codex') {

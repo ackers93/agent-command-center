@@ -1,6 +1,7 @@
 import AppKit
 import Darwin
 import Foundation
+import UserNotifications
 
 enum LaunchError: LocalizedError {
     case missingBuild, missingNode, portInUse(UInt16), runnerFailed(URL), browserFailed
@@ -22,26 +23,106 @@ enum LaunchError: LocalizedError {
 }
 
 @main
-struct Launcher {
-    @MainActor
-    static func main() async {
+@MainActor
+final class Launcher: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
+    private var opening: Task<Void, Never>?
+    private var pendingURL: URL?
+
+    static func main() {
         if CommandLine.arguments.dropFirst().first == "--choose-folder" {
             chooseFolder(startingAt: CommandLine.arguments.dropFirst(2).first, exchange: CommandLine.arguments.dropFirst(3).first)
             return
         }
-        do {
-            let address = try await launchDashboard()
-            guard NSWorkspace.shared.open(address) else { throw LaunchError.browserFailed }
-        } catch {
-            let application = NSApplication.shared
-            application.setActivationPolicy(.accessory)
-            application.activate(ignoringOtherApps: true)
-            let alert = NSAlert()
-            alert.messageText = "Agent Dashboard"
-            alert.informativeText = error.localizedDescription
-            alert.alertStyle = .warning
-            alert.runModal()
+        let application = NSApplication.shared
+        application.setActivationPolicy(.accessory)
+        let launcher = Launcher()
+        UNUserNotificationCenter.current().delegate = launcher
+        application.delegate = launcher
+        withExtendedLifetime(launcher) { application.run() }
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        let args = Array(CommandLine.arguments.dropFirst())
+        if args.first == "--notification" {
+            Task { await handleNotificationCommand(Array(args.dropFirst())) }
+        } else {
+            // Give Notification Center time to deliver a click that launched the app.
+            openDashboard(after: .milliseconds(350))
         }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse) async {
+        guard response.actionIdentifier == UNNotificationDefaultActionIdentifier,
+              let value = response.notification.request.content.userInfo["dashboardURL"] as? String,
+              let url = Self.dashboardURL(value) else { return }
+        await MainActor.run { self.openDashboard(url) }
+    }
+
+    nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification) async -> UNNotificationPresentationOptions {
+        [.banner, .list]
+    }
+
+    nonisolated private static func dashboardURL(_ value: String) -> URL? {
+        guard let url = URL(string: value), url.scheme == "http", url.host == "127.0.0.1",
+              let port = url.port, (1...65535).contains(port), url.path == "/",
+              url.user == nil, url.password == nil, url.fragment == nil else { return nil }
+        return url
+    }
+
+    private func openDashboard(_ target: URL? = nil, after delay: Duration = .zero) {
+        if let target { pendingURL = target }
+        guard opening == nil else { return }
+        opening = Task {
+            do {
+                try await Task.sleep(for: delay)
+                let home = try await Self.launchDashboard(preferredPort: pendingURL?.port)
+                let destination = pendingURL ?? home
+                if destination.port != home.port {
+                    _ = try await Self.launchDashboard(preferredPort: destination.port)
+                }
+                guard NSWorkspace.shared.open(destination) else { throw LaunchError.browserFailed }
+            } catch {
+                let application = NSApplication.shared
+                application.activate(ignoringOtherApps: true)
+                let alert = NSAlert()
+                alert.messageText = "Agent Dashboard"
+                alert.informativeText = error.localizedDescription
+                alert.alertStyle = .warning
+                alert.runModal()
+            }
+            NSApp.terminate(nil)
+        }
+    }
+
+    private func handleNotificationCommand(_ args: [String]) async {
+        let center = UNUserNotificationCenter.current()
+        do {
+            if args == ["authorize"], (await center.notificationSettings()).authorizationStatus == .notDetermined {
+                _ = try await center.requestAuthorization(options: [.alert])
+            }
+            let status = (await center.notificationSettings()).authorizationStatus
+            let allowed = status == .authorized || status == .provisional
+            if args.first == "post" {
+                guard args.count == 4, let url = Self.dashboardURL(args[3]) else { exit(2) }
+                if allowed {
+                    let content = UNMutableNotificationContent()
+                    content.title = args[1]
+                    content.body = args[2]
+                    content.userInfo = ["dashboardURL": url.absoluteString]
+                    // Schedule after the helper exits so a foreground app can't suppress the banner.
+                    let trigger = UNTimeIntervalNotificationTrigger(timeInterval: 1, repeats: false)
+                    try await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: trigger))
+                }
+            } else if args != ["status"] && args != ["authorize"] {
+                exit(2)
+            }
+            print(allowed ? "allowed" : status == .denied ? "denied" : "not-determined")
+        } catch {
+            print("unavailable")
+        }
+        if opening == nil { exit(0) }
     }
 
     @MainActor
@@ -53,7 +134,7 @@ struct Launcher {
         withExtendedLifetime(picker) { application.run() }
     }
 
-    private static func launchDashboard() async throws -> URL {
+    private static func launchDashboard(preferredPort: Int?) async throws -> URL {
         let project = Bundle.main.bundleURL.deletingLastPathComponent()
         let files = FileManager.default
         let server = project.appendingPathComponent("server/index.ts")
@@ -64,7 +145,7 @@ struct Launcher {
         }
 
         let environment = ProcessInfo.processInfo.environment
-        let port = environment["VILLAGE_PORT"].flatMap(UInt16.init).flatMap { $0 == 0 ? nil : $0 } ?? 4317
+        let port = preferredPort.map(UInt16.init) ?? environment["VILLAGE_PORT"].flatMap(UInt16.init).flatMap { $0 == 0 ? nil : $0 } ?? 4317
         let address = URL(string: "http://127.0.0.1:\(port)/")!
         let stateURL = address.appendingPathComponent("api/state")
         let config = URLSessionConfiguration.ephemeral

@@ -59,6 +59,12 @@ session with your new prompt. **Mark reviewed** clears an inbox item. Apply any
 changes you want to keep from a separate worktree.
 
 The inbox includes completed runs, failures, stopped runs, and questions.
+Choose **Inbox → Notifications → Turn on** to get macOS notifications when a
+run needs input, fails, or has a diff ready. Allow notifications for **Agent
+Dashboard** when macOS asks. Clicking a notification opens its run or diff
+in the dashboard. Use **Send test notification** to check the setup, or
+**Turn off** to stop future notifications.
+
 CLI turns run without an interactive approval dialog. Reported permission blocks
 surface in the activity log, where you can ask for a different approach.
 

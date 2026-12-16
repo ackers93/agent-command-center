@@ -44,6 +44,8 @@ export type BranchApplyPreview = {
   conflicts: string[];
   token?: string;
 };
+export type NotificationPermission = 'allowed' | 'denied' | 'not-determined' | 'unavailable';
+export type NotificationSettings = { enabled: boolean; permission: NotificationPermission };
 export type Log = { id: number; kind: 'user' | 'agent' | 'tool' | 'system' | 'image' | 'reference'; text: string; at: number };
 export type NativeSession = {
   id: string; projectId: string; agent: Agent; sessionId: string; geminiBackend?: 'antigravity'; resumeExecutable?: string;

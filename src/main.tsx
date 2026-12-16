@@ -4,11 +4,11 @@ import { createRoot } from 'react-dom/client';
 import {
   Activity, Archive, ArchiveRestore, Copy, ArrowDownRight, ArrowRight, ArrowUp, Check, ChevronDown, ChevronRight, Clock,
   Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, ListTodo, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
-  Send, Square, SquarePlus, Terminal, FlaskConical, Columns2, Trash2, X,
+  Send, Square, SquarePlus, Terminal, FlaskConical, Columns2, Trash2, Bell, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, comparisonAgents, defaultRepositoryPath, isNativeSession, names } from './types.ts';
 import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, Log, ModelChoice, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
-import type { BranchApplyPreview, BranchCheckout, CommandSmokeResult, Comparison, ComparisonAgent, ComparisonSmoke } from './types.ts';
+import type { BranchApplyPreview, BranchCheckout, CommandSmokeResult, Comparison, ComparisonAgent, ComparisonSmoke, NotificationSettings } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -498,6 +498,64 @@ function Modal({ title, onClose, children, className }: { title: string; onClose
       {children}
     </section>
   </dialog>;
+}
+
+function NotificationsDialog({ close }: { close: () => void }) {
+  const [settings, setSettings] = useState<NotificationSettings>();
+  const [busy, setBusy] = useState(false);
+  const [error, setError] = useState('');
+  const [message, setMessage] = useState('');
+  useEffect(() => {
+    const controller = new AbortController();
+    void api<NotificationSettings>('/notifications', undefined, undefined, controller.signal).then(setSettings)
+      .catch((error: Error) => { if (!controller.signal.aborted) setError(error.message); });
+    return () => controller.abort();
+  }, []);
+
+  async function change(enabled: boolean) {
+    setBusy(true);
+    setError('');
+    setMessage(enabled ? 'Checking macOS notification permission…' : '');
+    try {
+      setSettings(await api<NotificationSettings>('/notifications', { enabled }, 'PUT'));
+      setMessage('');
+    } catch (error) {
+      setMessage('');
+      setError((error as Error).message);
+    } finally { setBusy(false); }
+  }
+
+  async function test() {
+    setBusy(true);
+    setError('');
+    setMessage('');
+    try {
+      await api('/notifications/test', {});
+      setMessage('Test notification scheduled.');
+    } catch (error) { setError((error as Error).message); }
+    finally { setBusy(false); }
+  }
+
+  return <Modal title="Notifications" onClose={() => { if (!busy) close(); }}>
+    <div className="modal-form">
+      <p>Get a macOS notification when a run needs input, fails, or has a diff ready to review.</p>
+      {!settings && !error && <p className="muted" role="status">Checking notification settings…</p>}
+      {settings && <>
+        <p><strong>{settings.enabled ? 'Notifications on' : 'Notifications off'}</strong></p>
+        {settings.permission === 'denied' && <p className="form-note">Allow Agent Dashboard in System Settings → Notifications.</p>}
+        {settings.permission === 'unavailable' && <p className="form-note">Agent Dashboard could not reach macOS Notification Center. Check that the Finder launcher in this checkout is up to date.</p>}
+      </>}
+      {message && <p role="status" className="form-note">{message}</p>}
+      {error && <p role="alert" className="error">{error}</p>}
+      <div className="modal-actions">
+        {settings?.enabled && settings.permission === 'allowed' && <button className="secondary" type="button" disabled={busy}
+          onClick={() => void test()}>Send test notification</button>}
+        {settings && <button className={settings.enabled ? 'secondary' : 'primary'} type="button"
+          disabled={busy || (!settings.enabled && settings.permission === 'unavailable')}
+          onClick={() => void change(!settings.enabled)}>{settings.enabled ? 'Turn off' : 'Turn on'}</button>}
+      </div>
+    </div>
+  </Modal>;
 }
 
 function MoveToTrashDialog({ target, close, moved, refresh }: {
@@ -1497,6 +1555,8 @@ function ComparisonDetail({ comparison, runs, revision, openRun, refresh }: {
 function App() {
   const [data, setData] = useState<State>();
   const [page, setPage] = useState<Page>('overview');
+  const [showNotifications, setShowNotifications] = useState(false);
+  const handledLink = useRef(false);
   const [projectFilters, setProjectFilters] = useState(defaultFilters);
   const [workspace, setWorkspace] = useState(restoreWorkspace);
   const [inboxReviewId, setInboxReviewId] = useState<string>();
@@ -1618,6 +1678,28 @@ function App() {
       requestAnimationFrame(() => inboxReviewBox.current?.scrollIntoView({ block: 'start' }));
     }
   }
+  useEffect(() => {
+    if (!data || handledLink.current) return;
+    const params = new URLSearchParams(window.location.search);
+    const reviewId = params.get('review');
+    const sessionId = params.get('run') ?? params.get('session');
+    if ((reviewId || params.has('session')) && data.nativeSessionsLoading) return;
+    handledLink.current = true;
+    if (params.get('notifications') === '1') {
+      go('inbox');
+      setShowNotifications(true);
+    } else if (reviewId) {
+      const review = data.nativeReviews.find(review => review.id === reviewId);
+      const session = review && nativeById.get(review.sessionId);
+      if (review && session) openInboxEntry({ kind: 'native', session, review });
+      else { go('inbox'); setError('This diff is no longer available.'); }
+    } else if (sessionId) {
+      const session = sessionsById.get(sessionId);
+      if (session) openRun(session, 'replace', params.get('view') === 'diff' ? 'diff' : 'activity');
+      else { go('inbox'); setError('This run is no longer available.'); }
+    }
+  }, [data]);
+
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
   function newSession(mode: 'run' | 'chat', ticket?: JiraIssueDraft) {
     setJiraRunTicket(ticket);
@@ -1732,7 +1814,9 @@ function App() {
               </section>
               {page === 'overview' && <section className="panel inbox-panel" aria-label="Inbox">
                 <div className="panel-head"><div><Inbox size={19} /><h2>Inbox</h2>{inboxEntries.length > 0 && <span className="nav-count">{inboxEntries.length}</span>}</div>
-                  {inboxEntries.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
+                  <div><button className="icon-button" aria-label="Notifications" title="Notifications" onClick={() => setShowNotifications(true)}><Bell size={17} /></button>
+                    {inboxEntries.length > 4 && <button className="icon-button" aria-label="View all inbox items" onClick={() => go('inbox')}><ChevronRight size={17} /></button>}
+                  </div>
                 </div>
                 <div className="inbox-body"><InboxRows entries={inboxEntries.slice(0, 4)} open={openInboxEntry} projects={data.projects} compact /></div>
                 {readyForReview && <div className="inbox-footer"><button className="secondary review-button" onClick={() => openInboxEntry(readyForReview, true)}>
@@ -1789,7 +1873,8 @@ function App() {
               </div>
             </div>
           </> : data && page === 'inbox' ? <>
-            <div className="page-heading"><div><h1>Inbox</h1><p>Answer questions, investigate failures, and review results.</p></div></div>
+            <div className="page-heading"><div><h1>Inbox</h1><p>Answer questions, investigate failures, and review results.</p></div>
+              <button className="secondary" onClick={() => setShowNotifications(true)}><Bell size={17} /> Notifications</button></div>
             <div className={reviewSession ? 'project-review-grid' : undefined}>
               <section className="panel project-panel" aria-label="Inbox items">
                 <div className="inbox-body"><InboxRows entries={inboxEntries} open={openInboxEntry} projects={data.projects} /></div>
@@ -1834,6 +1919,7 @@ function App() {
       </div>
     </main>
 
+    {showNotifications && <NotificationsDialog close={() => setShowNotifications(false)} />}
     {dialog && data && <Modal title={dialog === 'comparison' ? 'Compare Claude and Codex' : dialog === 'run' ? (jiraRunTicket ? `Start a run for ${jiraRunTicket.key}` : 'Start a run') : dialog === 'chat' ? 'New chat' : dialog === 'attach'
       ? 'Attach a repository' : dialog === 'project' ? 'Add a project' : 'Add an MCP connection'}
       onClose={closeDialog}>
