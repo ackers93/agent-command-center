@@ -675,6 +675,9 @@ legend { margin-bottom: 5px; }
 .jira-ticket-details { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 7px; }
 .jira-ticket-details .jira-ticket-meta { padding: 0; }
 .jira-ticket-details p { white-space: pre-wrap; overflow-wrap: anywhere; }
+.jira-start-run { justify-self: start; }
+.jira-run-ticket { overflow-wrap: anywhere; }
+.jira-run-ticket a { color: inherit; font-weight: 700; }
 .jira-more, .jira-empty { margin-top: 8px; }
 @media (max-width: 560px) {
   .jira-heading { align-items: flex-start; flex-wrap: wrap; }

@@ -7,7 +7,7 @@ import {
   Send, Square, SquarePlus, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
 import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, GitHubReview, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -45,6 +45,8 @@ function restoreWorkspace(): SessionWorkspaceView {
 }
 
 type InboxEntry = { kind: 'run'; run: Run } | { kind: 'native'; session: NativeSession; review: NativeReview };
+const runTaskLimit = 16_000;
+const jiraRunInstructions = '\n\nRun instructions\n';
 const nav = [
   { id: 'overview', label: 'Overview', icon: House },
   { id: 'inbox', label: 'Inbox', icon: Inbox },
@@ -1238,6 +1240,7 @@ function App() {
   const [inboxReviewId, setInboxReviewId] = useState<string>();
   const [attachRunId, setAttachRunId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
+  const [jiraRunTicket, setJiraRunTicket] = useState<JiraIssueDraft>();
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
   const [references, setReferences] = useState<Reference[]>([]);
   const [busy, setBusy] = useState(false);
@@ -1350,10 +1353,17 @@ function App() {
     }
   }
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
-  function newSession(mode: 'run' | 'chat') {
+  function newSession(mode: 'run' | 'chat', ticket?: JiraIssueDraft) {
+    setJiraRunTicket(ticket);
     setReferences([]);
     setChosenAgent(agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
     showDialog(mode);
+  }
+  function closeDialog() {
+    if (busy) return;
+    setJiraRunTicket(undefined);
+    setDialog(undefined);
+    setError('');
   }
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -1379,13 +1389,20 @@ function App() {
       } else {
         const uploaded = chosenAgent === 'codex' ? await uploadReferences(references) : [];
         setReferences(uploaded);
+        const ticket = dialog === 'run' ? jiraRunTicket : undefined;
+        const task = form.get('task');
+        const instructions = typeof task === 'string' ? task.trim() : '';
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? {
             repositoryPath: form.get('path'), workspaceMode: form.get('workspaceMode'), allowGitWrites: form.has('allowGitWrites'),
+            jiraIssueUrl: ticket?.url,
           } : {}),
-          model: form.get('model') ?? undefined, task: form.get('task'), mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
+          model: form.get('model') ?? undefined,
+          task: ticket ? ticket.task + jiraRunInstructions + (instructions || 'Implement this Jira ticket in the selected repository.') : task,
+          mcpIds: form.getAll('mcps'), references: uploaded.map(reference => reference.id),
         });
         await refresh();
+        setJiraRunTicket(undefined);
         setDialog(undefined);
         openRun(run, form.get('placement') === 'replace' ? 'replace' : 'above');
       }
@@ -1507,7 +1524,8 @@ function App() {
                   initialTurn={selectedReview.id} refresh={refresh} />
               </section>}
             </div>
-          </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} /> : data && page === 'trash' ? <>
+          </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api}
+            startRun={data ? ticket => newSession('run', ticket) : undefined} /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
               <button className="secondary" onClick={() => go('projects')}><FolderGit2 size={16} /> Back to Projects</button></div>
             <TrashView items={data.trash ?? []} refresh={refresh} />
@@ -1526,9 +1544,9 @@ function App() {
       </div>
     </main>
 
-    {dialog && data && <Modal title={dialog === 'run' ? 'Start a run' : dialog === 'chat' ? 'New chat' : dialog === 'attach'
+    {dialog && data && <Modal title={dialog === 'run' ? (jiraRunTicket ? `Start a run for ${jiraRunTicket.key}` : 'Start a run') : dialog === 'chat' ? 'New chat' : dialog === 'attach'
       ? 'Attach a repository' : dialog === 'project' ? 'Add a project' : 'Add an MCP connection'}
-      onClose={() => { if (!busy) { setDialog(undefined); setError(''); } }}>
+      onClose={closeDialog}>
       <form key={dialog} className="modal-form" onSubmit={submit}>
         {dialog === 'project' ? <>
           <RepositoryPathField />
@@ -1542,6 +1560,7 @@ function App() {
           <label>Bearer token environment variable <span className="muted">(optional)</span><input name="tokenEnv" placeholder="JIRA_MCP_TOKEN" /></label>
           <p className="form-note"><Plug size={16} /> Save the variable name here. Set its value in the shell that starts the dashboard.</p>
         </> : <>
+          {jiraRunTicket && <p className="jira-run-ticket"><a href={jiraRunTicket.url} target="_blank" rel="noreferrer">{jiraRunTicket.key}</a> {jiraRunTicket.title}</p>}
           <fieldset><legend>Agent</legend><div className="agent-choices">{agents.map(agent => <button key={agent} type="button" aria-pressed={chosenAgent === agent}
             className={chosenAgent === agent ? 'chosen' : ''} onClick={() => setChosenAgent(agent)}><AgentIcon agent={agent} small />{names[agent]}</button>)}</div></fieldset>
           <button className="text-button agent-status-refresh" type="button" disabled={busy} onClick={() => void checkAgents()}><RefreshCw size={14} /> Refresh agent status</button>
@@ -1554,16 +1573,17 @@ function App() {
             <RunRepositoryField projects={data.projects} />
             <RunWorkspaceField agent={chosenAgent} />
           </>}
-          <label>{dialog === 'run' ? 'Task' : 'Message'}<textarea name="task" rows={4} maxLength={16000}
-            placeholder={dialog === 'run' ? 'Describe what the agent should do…' : `Message ${names[chosenAgent]}…`}
-            required autoFocus onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
+          <label>{jiraRunTicket ? <>Additional instructions <span className="muted">(optional)</span></> : dialog === 'run' ? 'Task' : 'Message'}
+            <textarea name="task" rows={4} maxLength={jiraRunTicket ? runTaskLimit - jiraRunTicket.task.length - jiraRunInstructions.length : runTaskLimit}
+              placeholder={jiraRunTicket ? 'Add context or ask for a specific approach…' : dialog === 'run' ? 'Describe what the agent should do…' : `Message ${names[chosenAgent]}…`}
+              required={!jiraRunTicket} autoFocus onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}
           {!!data.mcps.length && <fieldset><legend>MCP connections</legend><div className="mcp-options">{data.mcps.map(server => <label key={server.id}><input type="checkbox" name="mcps" value={server.id} />{server.name}</label>)}</div></fieldset>}
           {(!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required') &&
             <p className="form-note"><Terminal size={16} /> {data.providers[chosenAgent].installed ? <>Sign in with <code>{listings[chosenAgent].command}</code> and refresh agent status.</> : <>{listings[chosenAgent].setup}, then refresh agent status.</>}</p>}
         </>}
         {error && <p className="error" role="alert">{error}</p>}
-        <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={() => { setDialog(undefined); setError(''); }}>Cancel</button>
+        <div className="modal-actions"><button type="button" className="secondary" disabled={busy} onClick={closeDialog}>Cancel</button>
           <button className="primary" type="submit" disabled={busy || ((dialog === 'run' || dialog === 'chat') &&
             (!data.providers[chosenAgent].installed || data.providers[chosenAgent].auth === 'sign-in-required'))}>
             {busy ? <LoaderCircle className="spin" size={17} /> : dialog === 'run' ? <ArrowDownRight size={17} /> : dialog === 'chat' ? <Send size={16} /> : <Plus size={17} />}

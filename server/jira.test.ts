@@ -47,6 +47,15 @@ test('imports description and named acceptance criteria as an editable task', as
   assert.equal(draft.acceptanceCriteria, 'The link opens Jira.');
 });
 
+test('accepts Jira ticket responses with null field names and an omitted description', async () => {
+  const draft = await loadJiraIssue(ticket, settings, async () => Response.json({
+    key: ticket.key, names: null, fields: { summary: 'Check rendering' },
+  }));
+  assert.equal(draft.title, 'Check rendering');
+  assert.equal(draft.description, undefined);
+  assert.equal(draft.acceptanceCriteria, undefined);
+});
+
 test('loads all assigned Jira pages, including done tickets, and normalizes their metadata', async () => {
   const cursors: (string | null)[] = [];
   const tickets = await loadAssignedJiraIssues(settings, async endpoint => {
@@ -111,7 +120,7 @@ else if (command === 'workitem' && action === 'search' && args.includes('--pagin
 } else if (command === 'workitem' && action === 'search' && args.some(x => x.includes('assignee = currentUser()'))) {
   console.log(JSON.stringify([issue]));
 } else if (command === 'workitem' && action === 'view' && args[0] === 'UI-123') {
-  console.log(JSON.stringify(issue));
+  console.log(JSON.stringify({ ...issue, names: null }));
 } else process.exit(1);
 `, { mode: 0o700 });
     await writeFile(join(directory, 'jira.json'), JSON.stringify({ acceptanceField: 'customfield_55' }));
@@ -121,7 +130,9 @@ else if (command === 'workitem' && action === 'search' && args.includes('--pagin
     }]);
     const assigned = await listAssignedJiraIssues(directory);
     assert.deepEqual(assigned.map(({ key, statusCategory }) => [key, statusCategory]), [['UI-123', undefined], ['UI-124', 'done']]);
-    const draft = await importJiraIssue(directory, ticket);
+    const pending = importJiraIssue(directory, ticket);
+    assert.equal(importJiraIssue(directory, ticket), pending);
+    const draft = await pending;
     assert.match(draft.task, /Description from Jira/);
     assert.match(draft.task, /Acceptance from Jira/);
   } finally {

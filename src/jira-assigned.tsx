@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { ChevronDown, ExternalLink, LoaderCircle, RefreshCw } from 'lucide-react';
+import { useEffect, useRef, useState } from 'react';
+import { ArrowDownRight, ChevronDown, ExternalLink, LoaderCircle, RefreshCw } from 'lucide-react';
 import type { JiraAssignedTicket, JiraIssueDraft } from './types.ts';
 
 type Api = <T>(path: string, body?: unknown, method?: string, signal?: AbortSignal) => Promise<T>;
@@ -11,22 +11,32 @@ function formatDate(value: string) {
   return Number.isNaN(date.getTime()) ? value : dates.format(date);
 }
 
-function TicketDetails({ api, ticket }: { api: Api; ticket: JiraAssignedTicket }) {
+function TicketDetails({ api, ticket, cache, startRun }: {
+  api: Api; ticket: JiraAssignedTicket; cache: Map<string, JiraIssueDraft>; startRun?: (ticket: JiraIssueDraft) => void;
+}) {
   const [attempt, setAttempt] = useState(0);
-  const [details, setDetails] = useState<JiraIssueDraft>();
+  const [details, setDetails] = useState(() => cache.get(ticket.url));
   const [error, setError] = useState('');
+  const [slow, setSlow] = useState(false);
   useEffect(() => {
+    if (cache.has(ticket.url)) return;
     const controller = new AbortController();
-    api<JiraIssueDraft>('/jira/issue', { url: ticket.url }, undefined, controller.signal).then(setDetails, (failure: Error) => {
+    const timer = window.setTimeout(() => setSlow(true), 8_000);
+    api<JiraIssueDraft>('/jira/issue', { url: ticket.url }, undefined, controller.signal).then(value => {
+      if (controller.signal.aborted) return;
+      cache.set(ticket.url, value);
+      setDetails(value);
+    }, (failure: Error) => {
       if (!controller.signal.aborted) setError(failure.message);
-    });
-    return () => controller.abort();
-  }, [api, ticket.url, attempt]);
+    }).finally(() => window.clearTimeout(timer));
+    return () => { controller.abort(); window.clearTimeout(timer); };
+  }, [api, cache, ticket.url, attempt]);
 
   if (error) return <div className="error" role="alert">{error} <button className="secondary" type="button" onClick={() => {
-    setError(''); setAttempt(value => value + 1);
+    setError(''); setSlow(false); setAttempt(value => value + 1);
   }}>Retry</button></div>;
-  if (!details) return <p className="loading" role="status"><LoaderCircle className="spin" size={16} /> Loading ticket details…</p>;
+  if (!details) return <p className="loading" role="status"><LoaderCircle className="spin" size={16} />
+    {slow ? 'Still waiting for Jira to return the ticket details…' : 'Loading ticket details…'}</p>;
   return <div className="jira-ticket-details">
     {((details.project && !ticket.project) || (details.updated && !ticket.updated) || (details.dueDate && !ticket.dueDate)) &&
       <dl className="jira-ticket-meta">
@@ -37,10 +47,13 @@ function TicketDetails({ api, ticket }: { api: Api; ticket: JiraAssignedTicket }
     {details.description && <section><h3>Description</h3><p>{details.description}</p></section>}
     {details.acceptanceCriteria && <section><h3>Acceptance criteria</h3><p>{details.acceptanceCriteria}</p></section>}
     {!details.description && !details.acceptanceCriteria && <p>No description or acceptance criteria in Jira.</p>}
+    <button className="primary jira-start-run" type="button" disabled={!startRun} onClick={() => startRun?.(details)}>
+      <ArrowDownRight size={17} /> Start a run
+    </button>
   </div>;
 }
 
-export function JiraAssigned({ api }: { api: Api }) {
+export function JiraAssigned({ api, startRun }: { api: Api; startRun?: (ticket: JiraIssueDraft) => void }) {
   const [tickets, setTickets] = useState<JiraAssignedTicket[]>();
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -50,6 +63,7 @@ export function JiraAssigned({ api }: { api: Api }) {
   const [project, setProject] = useState('');
   const [expanded, setExpanded] = useState<string>();
   const [limit, setLimit] = useState(pageSize);
+  const detailsCache = useRef(new Map<string, JiraIssueDraft>());
   useEffect(() => {
     const controller = new AbortController();
     api<JiraAssignedTicket[]>('/jira/issues?scope=all-assigned', undefined, undefined, controller.signal).then(value => {
@@ -80,6 +94,7 @@ export function JiraAssigned({ api }: { api: Api }) {
   });
 
   function refresh() {
+    detailsCache.current = new Map();
     setLoading(true);
     setError('');
     setAttempt(value => value + 1);
@@ -131,7 +146,8 @@ export function JiraAssigned({ api }: { api: Api }) {
               {ticket.dueDate && <div><dt>Due</dt><dd><time dateTime={ticket.dueDate}>{formatDate(ticket.dueDate)}</time></dd></div>}
             </dl>
           </div>
-          {expanded === ticket.key && <TicketDetails api={api} ticket={ticket} />}
+          {expanded === ticket.key && <TicketDetails key={`${ticket.url}:${attempt}`} api={api} ticket={ticket}
+            cache={detailsCache.current} startRun={startRun} />}
         </li>)}</ul>
         {filtered.length > limit && <button className="secondary jira-more" type="button" onClick={() => setLimit(value => value + pageSize)}>Show more tickets</button>}
       </section>

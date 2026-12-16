@@ -74,10 +74,11 @@ async function jiraSettings(configInput: Awaited<ReturnType<typeof localConfig>>
 
 const issueSchema = z.object({
   key: z.string().regex(issueKey),
-  fields: z.object({ summary: z.string(), description: z.unknown() }).catchall(z.unknown()),
-  names: z.record(z.string(), z.string()).optional(),
+  fields: z.object({ summary: z.string(), description: z.unknown().optional() }).catchall(z.unknown()),
+  names: z.record(z.string(), z.string()).nullish(),
 });
 const projectField = z.object({ key: z.string(), name: z.string() });
+const ticketReadTimeout = 90_000;
 
 type AdfNode = { type?: string; text?: string; attrs?: Record<string, unknown>; content?: unknown[] };
 
@@ -115,12 +116,12 @@ function jiraEndpoint(settings: Settings, path: string) {
   return new URL(`${base}/rest/api/3/${path}`);
 }
 
-async function jiraRequest(endpoint: URL, settings: Settings, request: typeof fetch): Promise<unknown> {
+async function jiraRequest(endpoint: URL, settings: Settings, request: typeof fetch, timeout = 15_000): Promise<unknown> {
   let response;
   try {
     response = await request(endpoint, {
       headers: { Accept: 'application/json', Authorization: 'Basic ' + Buffer.from(`${settings.email}:${settings.token}`).toString('base64') },
-      redirect: 'error', signal: AbortSignal.timeout(15_000),
+      redirect: 'error', signal: AbortSignal.timeout(timeout),
     });
   } catch {
     throw new JiraIntakeError(502, 'Could not reach Jira. Check the network connection and try again.');
@@ -146,7 +147,7 @@ export async function loadJiraIssue(ticket: Ticket, settings: Settings, request:
   endpoint.searchParams.set('fields', settings.acceptanceField
     ? `summary,description,${settings.acceptanceField}` : '*all,-comment,-attachment,-worklog');
   endpoint.searchParams.set('expand', 'names');
-  return issueDraft(await jiraRequest(endpoint, settings, request), new URL(ticket.url).origin, settings.acceptanceField);
+  return issueDraft(await jiraRequest(endpoint, settings, request, ticketReadTimeout), new URL(ticket.url).origin, settings.acceptanceField);
 }
 
 function issueDraft(raw: unknown, origin: string, acceptanceField?: string): JiraIssueDraft {
@@ -187,9 +188,9 @@ function ticketSummaries(raw: unknown, site: string): JiraTicketSummary[] {
   }));
 }
 
-async function acli(args: string[], paginated = false) {
+async function acli(args: string[], extended = false) {
   return execute('acli', ['jira', ...args], {
-    env: providerEnv, timeout: paginated ? 90_000 : 15_000, maxBuffer: paginated ? 32_000_000 : 4_000_000,
+    env: providerEnv, timeout: extended ? ticketReadTimeout : 15_000, maxBuffer: extended ? 32_000_000 : 4_000_000,
   });
 }
 
@@ -201,8 +202,8 @@ async function acliSite() {
   } catch { return undefined; }
 }
 
-async function acliJson(args: string[], paginated = false): Promise<unknown> {
-  try { return JSON.parse((await acli(['workitem', ...args, '--json'], paginated)).stdout); }
+async function acliJson(args: string[], extended = false): Promise<unknown> {
+  try { return JSON.parse((await acli(['workitem', ...args, '--json'], extended)).stdout); }
   catch (error) {
     const failure = error as { stderr?: string; killed?: boolean };
     if (failure.killed) throw new JiraIntakeError(502, 'Atlassian CLI timed out. Try again shortly.');
@@ -233,12 +234,23 @@ async function configuredJira(data: string, ticket?: Ticket) {
   }
 }
 
-export async function importJiraIssue(data: string, ticket: Ticket): Promise<JiraIssueDraft> {
+const pendingIssueReads = new Map<string, Promise<JiraIssueDraft>>();
+
+export function importJiraIssue(data: string, ticket: Ticket): Promise<JiraIssueDraft> {
+  const key = JSON.stringify([data, ticket.url]);
+  const pending = pendingIssueReads.get(key);
+  if (pending) return pending;
+  const read = readJiraIssue(data, ticket).finally(() => pendingIssueReads.delete(key));
+  pendingIssueReads.set(key, read);
+  return read;
+}
+
+async function readJiraIssue(data: string, ticket: Ticket): Promise<JiraIssueDraft> {
   const connection = await configuredJira(data, ticket);
   if (connection.settings) return loadJiraIssue(ticket, connection.settings);
   const fields = connection.acceptanceField
     ? `summary,description,${connection.acceptanceField}` : '*all,-comment,-attachment,-worklog';
-  const result = await acliJson(['view', ticket.key, '--fields', fields]);
+  const result = await acliJson(['view', ticket.key, '--fields', fields], true);
   return issueDraft(result, `https://${connection.site}`, connection.acceptanceField);
 }
 

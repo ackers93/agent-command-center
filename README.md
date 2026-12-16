@@ -133,7 +133,9 @@ its worktree and diff.
 Open **Jira** in the dashboard to see tickets assigned to your connected Jira
 account, including completed work. Search by key or title, or filter by project
 and status. Expand a ticket to read its description and acceptance criteria, or
-open the ticket in Jira for its full history.
+open the ticket in Jira for its full history. Choose **Start a run** on an
+expanded ticket to pick a repository, agent, and model and add optional
+instructions. The run receives the ticket text and retains its Jira link.
 
 The dashboard uses the active Jira site from `acli jira auth status`. Sign in
 with `acli jira auth login --web`, or use the runner’s Jira Cloud API token
