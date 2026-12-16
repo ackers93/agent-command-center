@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import { execute, providerEnv } from './providers.ts';
-import type { GitHubCheck, GitHubReview } from '../src/types.ts';
+import type { GitHubCheck, GitHubPullStatus, GitHubReview } from '../src/types.ts';
 
 const pullPath = /^\/([a-z\d-]+)\/([a-z\d_.-]+)\/pull\/([1-9]\d{0,9})(?:\/(?:files|checks|commits|conversation))?\/?$/i;
 
@@ -38,11 +38,14 @@ async function gh(args: string[]) {
   }
 }
 
-const summary = z.object({
-  title: z.string(),
+const pullStatus = z.object({
   state: z.enum(['OPEN', 'CLOSED', 'MERGED']),
   isDraft: z.boolean(),
   reviewDecision: z.string(),
+});
+
+const summary = pullStatus.extend({
+  title: z.string(),
   headRefName: z.string(),
   baseRefName: z.string(),
   statusCheckRollup: z.array(z.object({
@@ -52,6 +55,13 @@ const summary = z.object({
     workflowName: z.string().optional(),
   })).nullable(),
 });
+
+export async function loadGitHubPullStatus(pull: NonNullable<ReturnType<typeof githubPullRequest>>): Promise<GitHubPullStatus> {
+  const raw = await gh(['pr', 'view', pull.url, '--json', 'state,isDraft,reviewDecision']);
+  const status = pullStatus.safeParse(raw);
+  if (!status.success) throw new GitHubReviewError('GitHub returned an unexpected pull request status.');
+  return status.data;
+}
 
 const threadPages = z.array(z.object({ data: z.object({ repository: z.object({
   pullRequest: z.object({ reviewThreads: z.object({ nodes: z.array(z.object({

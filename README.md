@@ -40,7 +40,9 @@ A project-local Gemini CLI install is also supported for eligible Google account
 `npm install --prefix .local/providers @google/gemini-cli`. For that install,
 use `npm run gemini:login` to sign in. After signing in,
 use **Refresh agent status**. Existing Gemini CLI sessions keep using the
-original CLI for follow-ups.
+original CLI for follow-ups. Choose **Model** when starting a run or chat or
+sending a follow-up. Antigravity lists the models offered to the signed-in
+account. **Default** lets the connected CLI choose the model.
 
 ## First run
 
@@ -136,6 +138,8 @@ and status. Expand a ticket to read its description and acceptance criteria, or
 open the ticket in Jira for its full history. Choose **Start a run** on an
 expanded ticket to pick a repository, agent, and model and add optional
 instructions. The run receives the ticket text and retains its Jira link.
+Existing runs appear on the ticket with their run status. Pull requests linked
+from those runs show their GitHub status and link directly to the PR.
 
 The dashboard uses the active Jira site from `acli jira auth status`. Sign in
 with `acli jira auth login --web`, or use the runner’s Jira Cloud API token

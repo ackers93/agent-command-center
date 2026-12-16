@@ -141,6 +141,7 @@ if (name === 'codex' && args[0] === 'app-server') {
     print({ id: request.id, result: {} });
   });
 } else if (name === 'gemini') {
+  let model;
   require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
     const message = JSON.parse(line);
     const respond = result => print({ jsonrpc: '2.0', id: message.id, result });
@@ -151,10 +152,17 @@ if (name === 'codex' && args[0] === 'app-server') {
       print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'session_info_update', title: 'Gemini native title' } } });
       return respond({ sessionId: sid });
     }
+    if (message.method === 'session/set_model') {
+      if (message.params.sessionId !== sid) throw new Error('Gemini model set on the wrong session');
+      model = message.params.modelId;
+      return respond({});
+    }
     if (message.method !== 'session/prompt') return;
     const request = message.params.prompt[0].text;
     if (request.includes('PROJ-123') && !request.includes('use the configured Jira MCP tools')) throw new Error('Missing Jira MCP instructions');
     const prompt = request.split('\\n\\nIf you')[0];
+    if ((prompt === 'ask a model question' && model !== 'gemini-2.5-flash') ||
+        (prompt === 'follow-up' && model !== 'gemini-2.5-pro')) throw new Error('Gemini did not use the selected model');
     const text = prompt.includes('question') ? 'NEEDS_INPUT: Pick an option.' : 'Finished gemini';
     fs.writeFileSync(joinPath(attachedRepo(request), 'gemini.txt'), text + '\\n');
     print({ jsonrpc: '2.0', method: 'session/update', params: { update: { sessionUpdate: 'agent_message_chunk', content: { type: 'text', text } } } });
@@ -266,6 +274,7 @@ const fs = require('node:fs');
 const cwd = process.env.VILLAGE_NATIVE_CHECKOUT;
 const sessionId = '${agyId}';
 const file = require('node:path').join(process.env.CODEX_HOME, 'agy-followup');
+let model;
 const write = data => console.log(JSON.stringify({ jsonrpc: '2.0', ...data }));
 const replay = (sessionUpdate, text) => write({ method: 'session/update', params: { sessionId, update: { sessionUpdate, content: { type: 'text', text } } } });
 require('node:readline').createInterface({ input: process.stdin }).on('line', line => {
@@ -284,10 +293,18 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
       replay('user_message_chunk', fs.readFileSync(file, 'utf8'));
       replay('agent_message_chunk', 'Resumed Antigravity reply');
     }
-    return respond({ modes: { availableModes: [{ id: 'accept-edits' }] } });
+    return respond({
+      modes: { availableModes: [{ id: 'accept-edits' }] },
+      configOptions: [{ id: 'model', category: 'model', currentValue: 'default', options: [{ value: 'gemini-4-hydrogen' }] }],
+    });
+  }
+  if (method === 'session/set_config_option' && params.configId === 'model' && params.value === 'gemini-4-hydrogen') {
+    model = params.value;
+    return respond({});
   }
   if (method === 'session/set_mode') return respond({});
   if (method === 'session/prompt') {
+    if (model !== 'gemini-4-hydrogen') throw Error('Antigravity did not select the model before prompting');
     fs.writeFileSync(file, params.prompt[0].text);
     replay('agent_message_chunk', 'Resumed Antigravity reply');
     return respond({ stopReason: 'end_turn' });
@@ -419,7 +436,9 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     assert.deepEqual((await conversation(legacyGemini!.id)).messages.map(message => message.text),
       ['Outside Gemini CLI', 'An earlier Gemini CLI reply']);
     assert.deepEqual((await conversation(agy!.id)).messages.map(message => message.text), ['An earlier question', 'An earlier reply']);
-    const agyTurn = await request<NativeTurn>(nativePath(agy!.id) + '/follow-up', { prompt: 'Continue the existing chat' });
+    const agyTurn = await request<NativeTurn>(nativePath(agy!.id) + '/follow-up', {
+      prompt: 'Continue the existing chat', model: 'gemini-4-hydrogen',
+    });
     await eventually(async () => {
       const turn = (await state()).nativeTurns?.[agy!.id];
       return turn?.id === agyTurn.id && turn.status !== 'running' ? turn : undefined;
@@ -523,8 +542,8 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     await request('/trash/restore', nativeTrash);
     assert.deepEqual(await conversation(outsideCodex.id), nativeMessages);
     const mcp = await request<{ id: string }>('/mcps', { name: 'docs', url: 'https://example.com/mcp' });
-    const start = (agent: Agent, task: string, projectId?: string) => request<Run>('/runs', {
-      agent, ...(projectId ? { projectId } : { repositoryPath: project }), task, mcpIds: [mcp.id],
+    const start = (agent: Agent, task: string, projectId?: string, model?: string) => request<Run>('/runs', {
+      agent, ...(projectId ? { projectId } : { repositoryPath: project }), task, mcpIds: [mcp.id], model,
     });
     const find = async (id: string) => (await state()).runs.find(run => run.id === id);
     const waitStatus = (id: string, status: Run['status']) => eventually(async () => {
@@ -533,15 +552,16 @@ require('node:readline').createInterface({ input: process.stdin }).on('line', li
     });
 
     for (const agent of ['claude', 'codex', 'gemini'] as const) {
-      const run = await start(agent, agent === 'gemini' ? 'ask a question' : 'first task');
+      const run = agent === 'gemini' ? await start(agent, 'ask a model question', undefined, 'gemini-2.5-flash') : await start(agent, 'first task');
       if (agent === 'gemini') await waitStatus(run.id, 'waiting');
       if (agent === 'claude') {
         await eventually(async () => (await find(run.id))?.sessionId || undefined);
         await request('/runs/' + run.id, { title: 'Pinned Claude title' }, 'PATCH');
         assert.match(await readFile(transcript, 'utf8'), /"customTitle":"Pinned Claude title"/);
       }
-      await request('/runs/' + run.id + '/follow-up', { prompt: 'follow-up' });
+      await request('/runs/' + run.id + '/follow-up', { prompt: 'follow-up', model: agent === 'gemini' ? 'gemini-2.5-pro' : undefined });
       const done = await waitStatus(run.id, 'review');
+      if (agent === 'gemini') assert.equal(done.model, 'gemini-2.5-pro');
       assert.ok(done.sessionId);
       assert.equal(done.title, { claude: 'Pinned Claude title', codex: 'Fixture codex', gemini: 'Gemini native title' }[agent]);
       const events = await request<Log[]>('/runs/' + run.id + '/logs');

@@ -6,8 +6,8 @@ import {
   Code2, FolderGit2, FolderOpen, GitBranch, GitPullRequest, House, Inbox, ListTodo, LoaderCircle, MessageSquare, Pencil, Plus, Plug, RefreshCw,
   Send, Square, SquarePlus, Terminal, FlaskConical, Trash2, X,
 } from 'lucide-react';
-import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names, supportsModelSelection } from './types.ts';
-import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, Log, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, isNativeSession, names } from './types.ts';
+import type { Agent, Diff, FolderSuggestion, GitHubReview, JiraIssueDraft, Log, ModelChoice, NativeConversation, NativeDiff, NativeLiveTurn, NativeReview, NativeSession, NativeTurn, Project, ProjectSession, RepositoryChoice, Run, SessionWorkspace, State, Status, TrashItem } from './types.ts';
 import '@fontsource/pixelify-sans/latin-400.css';
 import '@fontsource/pixelify-sans/latin-700.css';
 import './styles.css';
@@ -686,36 +686,43 @@ const modelPresets = {
     { label: 'Sol', id: 'gpt-6.2-sol' },
     { label: 'Astra', id: 'gpt-6.3-astra' },
   ],
+  gemini: [
+    { label: 'Gemini 3.1 Pro', id: 'gemini-3.1-pro-preview' },
+    { label: 'Gemini 3 Flash', id: 'gemini-3-flash-preview' },
+    { label: 'Gemini 2.5 Pro', id: 'gemini-2.5-pro' },
+    { label: 'Gemini 2.5 Flash', id: 'gemini-2.5-flash' },
+  ],
 };
 
-function ModelField({ agent, model, disabled, compact }: { agent: Agent; model?: string; disabled?: boolean; compact?: boolean }) {
-  if (!supportsModelSelection(agent)) return null;
-  return <ModelButtons presets={modelPresets[agent]} model={model} disabled={disabled} compact={compact} />;
+function ModelField({ agent, model, disabled, compact, geminiBackend, geminiModels }: {
+  agent: Agent; model?: string; disabled?: boolean; compact?: boolean; geminiBackend?: Run['geminiBackend']; geminiModels?: ModelChoice[];
+}) {
+  const presets = agent === 'gemini' && geminiBackend === 'antigravity' ? geminiModels ?? [] : modelPresets[agent];
+  return <ModelButtons presets={presets} model={model} disabled={disabled} compact={compact} />;
 }
 
 function ModelButtons({ presets, model, disabled, compact }: {
-  presets: { label: string; id: string }[]; model?: string; disabled?: boolean; compact?: boolean;
+  presets: ModelChoice[]; model?: string; disabled?: boolean; compact?: boolean;
 }) {
-  const [selected, setSelected] = useState(() => model ? presets.find(preset => preset.id === model)?.id ?? null : undefined);
+  const [choice, setSelected] = useState<string | null | undefined>(model);
+  const selected = choice && !presets.some(preset => preset.id === choice) ? null : choice;
   const [customModel, setCustomModel] = useState(() => selected === null ? model ?? '' : '');
 
   return <fieldset disabled={disabled} className={compact ? 'compact-model' : undefined}>
-    {compact ? <select aria-label="Model" value={selected === null ? 'custom' : selected ?? ''} onChange={event => {
+    {!compact && <legend>Model</legend>}
+    {compact || presets.length > 6 ? <select aria-label="Model" value={selected === null ? 'custom' : selected ?? ''} onChange={event => {
       const value = event.target.value;
       setSelected(value === 'custom' ? null : value);
     }}>
       <option value="">Default model</option>
       {presets.map(({ id, label }) => <option key={id} value={id}>{label}</option>)}
       <option value="custom">Custom model</option>
-    </select> : <>
-      <legend>Model</legend>
-      <div className="model-choices">
-        <button type="button" aria-pressed={selected === undefined || selected === ''} onClick={() => setSelected('')}>Default</button>
-        {presets.map(({ id, label }) => <button key={id} type="button" aria-pressed={selected === id}
-          onClick={() => setSelected(id)}>{label}</button>)}
-        <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
-      </div>
-    </>}
+    </select> : <div className="model-choices">
+      <button type="button" aria-pressed={selected === undefined || selected === ''} onClick={() => setSelected('')}>Default</button>
+      {presets.map(({ id, label }) => <button key={id} type="button" aria-pressed={selected === id}
+        onClick={() => setSelected(id)}>{label}</button>)}
+      <button type="button" aria-pressed={selected === null} onClick={() => setSelected(null)}>Custom</button>
+    </div>}
     {selected === null
       ? <input name="model" aria-label="Custom model ID" placeholder="Enter model ID" maxLength={256} required pattern={String.raw`\s*\S+\s*`}
         value={customModel} onChange={event => setCustomModel(event.currentTarget.value)}
@@ -755,9 +762,9 @@ function WorkspaceSummary({ endpoint, worktree }: { endpoint: string; worktree?:
   </span>;
 }
 
-function NativeSessionDetail({ session, project, expand, activeTurn, reviews, refresh }: {
+function NativeSessionDetail({ session, project, expand, activeTurn, reviews, refresh, geminiModels }: {
   session: NativeSession; project?: Project; expand?: () => void; activeTurn?: NativeTurn; reviews: NativeReview[];
-  refresh: () => Promise<void>;
+  refresh: () => Promise<void>; geminiModels?: ModelChoice[];
 }) {
   const [copied, setCopied] = useState(false);
   const [showDiff, setShowDiff] = useState(false);
@@ -951,7 +958,7 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
         <div className="message-toolbar">
           {session.agent === 'codex' && <ReferencePicker compact value={references} change={setReferences} disabled={running || sending} />}
           <div className="message-actions">
-            <ModelField compact agent={session.agent} disabled={running || sending} />
+            <ModelField compact agent={session.agent} disabled={running || sending} geminiBackend={session.geminiBackend} geminiModels={geminiModels} />
             {running ? <button type="button" className="icon-button stop-button" disabled={stopping} onClick={() => void stop()}
               aria-label={stopping ? 'Stopping follow-up' : 'Stop follow-up'} title="Stop follow-up"><Square size={14} /></button>
               : <button type="submit" className="primary message-send" disabled={sending || !draft.trim()}
@@ -975,9 +982,9 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   </div>;
 }
 
-function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName }: {
+function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName, geminiModels }: {
   run: Run; revision: number; tab: ActivityTab; setTab?: (tab: ActivityTab) => void; refresh: () => Promise<void>;
-  attach?: () => void; repositoryName?: string;
+  attach?: () => void; repositoryName?: string; geminiModels?: ModelChoice[];
 }) {
   const [entries, setEntries] = useState<Log[]>([]);
   const [diff, setDiff] = useState<Diff>();
@@ -1144,7 +1151,8 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
                 disabled={busy} onClick={() => void act('', { archived: true }, 'PATCH')}><Archive size={15} /></button>
             </div>}
             <div className="message-actions">
-              <ModelField compact agent={run.agent} model={run.queuedModel ?? run.model} disabled={busy} />
+              <ModelField compact agent={run.agent} model={run.queuedModel ?? run.model} disabled={busy}
+                geminiBackend={run.geminiBackend} geminiModels={geminiModels} />
               {run.status === 'running' && <button type="button" className="icon-button stop-button" disabled={busy}
                 onClick={() => void act('stop')} aria-label="Stop run" title="Stop run"><Square size={13} /></button>}
               <button type="submit" className="primary message-send" disabled={busy || !followup.trim()}
@@ -1494,10 +1502,11 @@ function App() {
                       </div>
                     </div>
                     <div id={bodyId} className="session-panel-body" hidden={collapsed}>
-                      {native ? <NativeSessionDetail session={session} activeTurn={nativeTurn}
+                      {native ? <NativeSessionDetail session={session} activeTurn={nativeTurn} geminiModels={data.providers.gemini.models}
                         reviews={nativeReviews.filter(review => review.sessionId === session.id)} refresh={refresh} project={project}
                         expand={page === 'overview' ? () => go('projects') : undefined} />
                         : <RunDetail run={session} revision={revision} tab={tab} refresh={refresh} repositoryName={project?.name}
+                          geminiModels={data.providers.gemini.models}
                           attach={() => { setAttachRunId(session.id); showDialog('attach'); }}
                           setTab={tab => updatePanel(session.id, panel => ({ ...panel, tab }))} />}
                     </div>
@@ -1524,7 +1533,8 @@ function App() {
                   initialTurn={selectedReview.id} refresh={refresh} />
               </section>}
             </div>
-          </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api}
+          </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}
+            runStatus={run => <StatusChip status={run.status} label={runStatusLabel(run)} />}
             startRun={data ? ticket => newSession('run', ticket) : undefined} /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
               <button className="secondary" onClick={() => go('projects')}><FolderGit2 size={16} /> Back to Projects</button></div>
@@ -1568,7 +1578,8 @@ function App() {
             <option value="above">New panel above the selected panel</option>
             <option value="replace">Replace the selected panel</option>
           </select></label>}
-          <ModelField key={chosenAgent} agent={chosenAgent} disabled={busy} />
+          <ModelField key={chosenAgent} agent={chosenAgent} disabled={busy}
+            geminiBackend={data.providers.gemini.backend} geminiModels={data.providers.gemini.models} />
           {dialog === 'run' && <>
             <RunRepositoryField projects={data.projects} />
             <RunWorkspaceField agent={chosenAgent} />

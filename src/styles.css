@@ -657,7 +657,7 @@ legend { margin-bottom: 5px; }
 .jira-filters input, .jira-filters select { width: 100%; min-width: 0; }
 .jira-result-count { margin: 0 0 8px; color: var(--muted); }
 .jira-list { display: grid; gap: 6px; list-style: none; padding: 0; margin: 0; }
-.jira-list li { min-width: 0; border: 1px solid var(--line); border-radius: 5px 2px; background: var(--plate); }
+.jira-list > li { min-width: 0; border: 1px solid var(--line); border-radius: 5px 2px; background: var(--plate); }
 .jira-ticket { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 1px 5px; align-items: start; }
 .jira-ticket-toggle { display: flex; align-items: baseline; gap: 7px; width: 100%; min-height: 37px; padding: 7px 9px; border: 0; background: transparent; text-align: start; overflow-wrap: anywhere; }
 .jira-ticket-toggle:hover, .jira-ticket-toggle[aria-expanded="true"] { background: var(--inset); }
@@ -671,7 +671,15 @@ legend { margin-bottom: 5px; }
 .jira-status { padding: 0 5px; border-radius: 3px; background: var(--quiet-bg); color: var(--quiet); }
 .jira-status[data-category="indeterminate"] { background: var(--working-bg); color: var(--working); }
 .jira-status[data-category="done"] { background: var(--ready-bg); color: var(--ready); }
-.jira-ticket-details, .jira-list li > :is(.loading, .error) { margin: 0 9px 9px; }
+.jira-ticket-runs { margin: 0 9px 9px; padding: 4px 0 0; border-top: 1px solid var(--line); }
+.jira-ticket-runs ul { display: grid; gap: 4px; list-style: none; margin: 0; padding: 0; }
+.jira-ticket-run { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 9px; font-size: 14px; }
+.jira-run-link { min-width: 0; padding: 3px 2px; border: 0; border-radius: 3px; background: transparent; text-align: start; overflow-wrap: anywhere; }
+.jira-run-link:hover { background: var(--inset); text-decoration: underline; }
+.jira-run-link > span { font-weight: 700; }
+.jira-run-status, .jira-run-pull { display: flex; align-items: center; gap: 4px 6px; flex-wrap: wrap; }
+.jira-run-pull a { display: inline-flex; align-items: center; color: inherit; gap: 3px; }
+.jira-ticket-details, .jira-list > li > :is(.loading, .error) { margin: 0 9px 9px; }
 .jira-ticket-details { display: grid; gap: 10px; border-top: 1px solid var(--line); padding-top: 7px; }
 .jira-ticket-details .jira-ticket-meta { padding: 0; }
 .jira-ticket-details p { white-space: pre-wrap; overflow-wrap: anywhere; }

@@ -3,7 +3,7 @@ export type RepositoryChoice = { path: string; label: string };
 export type FolderSuggestion = { name: string; path: string };
 export const agents = ['claude', 'codex', 'gemini'] as const;
 export type Agent = typeof agents[number];
-export const supportsModelSelection = (agent: Agent) => agent === 'claude' || agent === 'codex';
+export type ModelChoice = { id: string; label: string };
 export const names: Record<Agent, string> = { claude: 'Claude', codex: 'Codex', gemini: 'Gemini' };
 export type Status = 'running' | 'waiting' | 'review' | 'failed' | 'stopped' | 'reviewed';
 export type Project = { id: string; name: string; path: string; historyOnly?: boolean; standalone?: boolean };
@@ -47,7 +47,7 @@ export type State = {
   nativeTurns?: Record<string, NativeTurn>;
   nativeReviews: NativeReview[];
   trash: TrashItem[];
-  providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown'; backend?: 'antigravity' }>;
+  providers: Record<Agent, { installed: boolean; auth: 'signed-in' | 'sign-in-required' | 'unknown'; backend?: 'antigravity'; models?: ModelChoice[] }>;
 };
 export type Diff = { status: string; patch: string; truncated: boolean };
 export type NativeReview = { id: string; sessionId: string; at: number; files: number; reviewedAt?: number };
@@ -63,6 +63,7 @@ export type GitHubCheck = {
   name: string; workflow?: string; url?: string; state: string;
   category: 'failed' | 'passed' | 'cancelled' | 'pending';
 };
+export type GitHubPullStatus = Pick<GitHubReview, 'state' | 'isDraft' | 'reviewDecision'>;
 export type GitHubReview = {
   url: string; number: string; title: string; state: 'OPEN' | 'CLOSED' | 'MERGED'; isDraft: boolean;
   reviewDecision: string; headRefName: string; baseRefName: string; checks: GitHubCheck[];

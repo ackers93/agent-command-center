@@ -3,7 +3,7 @@ import { mkdtemp, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { delimiter, join } from 'node:path';
 import { test } from 'node:test';
-import { githubPullRequest, loadGitHubReview } from './github-review.ts';
+import { githubPullRequest, loadGitHubPullStatus, loadGitHubReview } from './github-review.ts';
 import { providerEnv } from './providers.ts';
 
 test('recognizes canonical GitHub PR links and rejects other targets', () => {
@@ -40,12 +40,15 @@ test('loads status checks and unresolved review threads across GitHub pages', as
   try {
     await writeFile(join(directory, 'gh'), `#!/usr/bin/env node
 const args = process.argv.slice(2);
-if (args[0] === 'pr' && args[2] === ${JSON.stringify(pull.url)}) console.log(${JSON.stringify(JSON.stringify(summary))});
+if (args.join(' ') === ${JSON.stringify(`pr view ${pull.url} --json state,isDraft,reviewDecision`)}) {
+  console.log(JSON.stringify({ state: 'OPEN', isDraft: true, reviewDecision: 'REVIEW_REQUIRED' }));
+} else if (args[0] === 'pr' && args[2] === ${JSON.stringify(pull.url)}) console.log(${JSON.stringify(JSON.stringify(summary))});
 else if (args.includes('--paginate') && args.includes('--slurp') && args.includes('number=42')) {
   console.log(${JSON.stringify(JSON.stringify([page([{ ...thread, id: 'resolved', isResolved: true }]), page([thread])]))});
 } else process.exitCode = 1;
 `, { mode: 0o700 });
     providerEnv.PATH = [directory, originalPath].join(delimiter);
+    assert.deepEqual(await loadGitHubPullStatus(pull), { state: 'OPEN', isDraft: true, reviewDecision: 'REVIEW_REQUIRED' });
     const review = await loadGitHubReview(pull);
     assert.equal(review.reviewDecision, 'CHANGES_REQUESTED');
     assert.deepEqual(review.checks.map(check => check.category), ['failed', 'passed', 'pending']);

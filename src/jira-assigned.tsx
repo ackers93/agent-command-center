@@ -1,14 +1,45 @@
 import { useEffect, useRef, useState } from 'react';
-import { ArrowDownRight, ChevronDown, ExternalLink, LoaderCircle, RefreshCw } from 'lucide-react';
-import type { JiraAssignedTicket, JiraIssueDraft } from './types.ts';
+import type { ReactNode } from 'react';
+import { ArrowDownRight, ChevronDown, ExternalLink, GitPullRequest, LoaderCircle, RefreshCw } from 'lucide-react';
+import { names } from './types.ts';
+import type { GitHubPullStatus, JiraAssignedTicket, JiraIssueDraft, Run } from './types.ts';
 
 type Api = <T>(path: string, body?: unknown, method?: string, signal?: AbortSignal) => Promise<T>;
 const pageSize = 50;
 const dates = new Intl.DateTimeFormat(undefined, { dateStyle: 'medium' });
+const pullStates = { OPEN: 'Open', MERGED: 'Merged', CLOSED: 'Closed' };
+const reviewDecisions: Record<string, string> = { APPROVED: 'Approved', CHANGES_REQUESTED: 'Changes requested', REVIEW_REQUIRED: 'Review required' };
+type PullStatuses = Partial<Record<string, GitHubPullStatus | null>>;
 
 function formatDate(value: string) {
   const date = new Date(/^\d{4}-\d{2}-\d{2}$/.test(value) ? `${value}T00:00:00` : value);
   return Number.isNaN(date.getTime()) ? value : dates.format(date);
+}
+
+function TicketRuns({ ticket, runs, pullStatuses, openRun, runStatus }: {
+  ticket: string; runs: Run[]; pullStatuses: PullStatuses; openRun: (run: Run) => void; runStatus: (run: Run) => ReactNode;
+}) {
+  return <div className="jira-ticket-runs">
+    <ul aria-label={`Runs for ${ticket}`}>{runs.map(run => {
+      const pull = run.githubPullRequest;
+      const status = pull ? pullStatuses[pull.toLowerCase()] : undefined;
+      const decision = status?.state === 'OPEN' && !status.isDraft ? reviewDecisions[status.reviewDecision] : undefined;
+      return <li key={run.id} className="jira-ticket-run">
+        <button className="jira-run-link" type="button" onClick={() => openRun(run)}>
+          <span>{names[run.agent]}</span> {run.title}
+        </button>
+        <span className="jira-run-status">{runStatus(run)}{run.archivedAt && <span className="muted">Archived</span>}</span>
+        {pull && <div className="jira-run-pull">
+          <a href={pull} target="_blank" rel="noreferrer"><GitPullRequest size={15} /> PR #{pull.split('/').at(-1)}</a>
+          <span className="jira-status" data-category={status?.state === 'MERGED' ? 'done' : undefined}>
+            {status ? status.state === 'OPEN' && status.isDraft ? 'Draft' : pullStates[status.state]
+              : status === null ? 'Status unavailable' : 'Checking status…'}
+          </span>
+          {decision && <span className="muted">{decision}</span>}
+        </div>}
+      </li>;
+    })}</ul>
+  </div>;
 }
 
 function TicketDetails({ api, ticket, cache, startRun }: {
@@ -53,7 +84,9 @@ function TicketDetails({ api, ticket, cache, startRun }: {
   </div>;
 }
 
-export function JiraAssigned({ api, startRun }: { api: Api; startRun?: (ticket: JiraIssueDraft) => void }) {
+export function JiraAssigned({ api, runs, startRun, openRun, runStatus }: {
+  api: Api; runs?: Run[]; startRun?: (ticket: JiraIssueDraft) => void; openRun: (run: Run) => void; runStatus: (run: Run) => ReactNode;
+}) {
   const [tickets, setTickets] = useState<JiraAssignedTicket[]>();
   const [attempt, setAttempt] = useState(0);
   const [loading, setLoading] = useState(true);
@@ -63,6 +96,7 @@ export function JiraAssigned({ api, startRun }: { api: Api; startRun?: (ticket: 
   const [project, setProject] = useState('');
   const [expanded, setExpanded] = useState<string>();
   const [limit, setLimit] = useState(pageSize);
+  const [pullStatuses, setPullStatuses] = useState<PullStatuses>({});
   const detailsCache = useRef(new Map<string, JiraIssueDraft>());
   useEffect(() => {
     const controller = new AbortController();
@@ -92,6 +126,43 @@ export function JiraAssigned({ api, startRun }: { api: Api; startRun?: (ticket: 
     const text = [ticket.key, ticket.title, ticket.status, ticket.issueType, ticket.priority, ticket.project?.name].join(' ').toLowerCase();
     return (!status || ticket.status === status) && (!project || key === project) && terms.every(term => text.includes(term));
   });
+  const visible = filtered.slice(0, limit);
+  const runsByTicket = new Map<string, Run[]>();
+  for (const run of runs ?? []) {
+    if (!run.jiraIssue) continue;
+    const key = run.jiraIssue.url.toLowerCase();
+    const linked = runsByTicket.get(key);
+    if (linked) linked.push(run);
+    else runsByTicket.set(key, [run]);
+  }
+  const pulls = new Map<string, string>();
+  for (const ticket of visible) {
+    const linked = runsByTicket.get(ticket.url.toLowerCase());
+    linked?.sort((left, right) => right.updated - left.updated);
+    for (const run of linked ?? []) {
+      const pull = run.githubPullRequest?.toLowerCase();
+      if (pull && !pulls.has(pull)) pulls.set(pull, run.id);
+    }
+  }
+  const visiblePulls = JSON.stringify([...pulls].sort(([left], [right]) => left.localeCompare(right)));
+
+  useEffect(() => {
+    const requests = JSON.parse(visiblePulls) as [string, string][];
+    if (!requests.length) return;
+    const controller = new AbortController();
+    async function loadStatuses() {
+      for (let start = 0; start < requests.length && !controller.signal.aborted; start += 4) {
+        await Promise.all(requests.slice(start, start + 4).map(async ([url, id]) => {
+          const result = await api<GitHubPullStatus & { url: string }>(`/runs/${id}/github-status`, undefined, undefined, controller.signal).catch(() => null);
+          if (!controller.signal.aborted && (!result || result.url.toLowerCase() === url)) {
+            setPullStatuses(previous => ({ ...previous, [url]: result }));
+          }
+        }));
+      }
+    }
+    void loadStatuses();
+    return () => controller.abort();
+  }, [api, visiblePulls, attempt]);
 
   function refresh() {
     detailsCache.current = new Map();
@@ -129,26 +200,30 @@ export function JiraAssigned({ api, startRun }: { api: Api; startRun?: (ticket: 
         </div>
         <p className="jira-result-count" role="status">{filtered.length === tickets.length ? `${tickets.length} assigned` : `${filtered.length} of ${tickets.length} matched`}</p>
         {!filtered.length && <p className="jira-empty">{tickets.length ? 'No tickets match these filters.' : 'No Jira tickets are assigned to your account.'}</p>}
-        <ul className="jira-list">{filtered.slice(0, limit).map(ticket => <li key={ticket.key}>
-          <div className="jira-ticket">
-            <button type="button" className="jira-ticket-toggle" aria-expanded={expanded === ticket.key}
-              onClick={() => setExpanded(current => current === ticket.key ? undefined : ticket.key)}>
-              <ChevronDown size={16} aria-hidden="true" />
-              <span><strong>{ticket.key}</strong> {ticket.title}</span>
-            </button>
-            <a href={ticket.url} target="_blank" rel="noreferrer" aria-label={`Open ${ticket.key} in Jira`} title="Open in Jira"><ExternalLink size={16} /></a>
-            <dl className="jira-ticket-meta">
-              <div><dt>Status</dt><dd className="jira-status" data-category={ticket.statusCategory}>{ticket.status ?? 'Unknown'}</dd></div>
-              {ticket.priority && <div><dt>Priority</dt><dd>{ticket.priority}</dd></div>}
-              {ticket.issueType && <div><dt>Type</dt><dd>{ticket.issueType}</dd></div>}
-              <div><dt>Project</dt><dd>{ticket.project?.name ?? ticket.key.split('-')[0]}</dd></div>
-              {ticket.updated && <div><dt>Updated</dt><dd><time dateTime={ticket.updated}>{formatDate(ticket.updated)}</time></dd></div>}
-              {ticket.dueDate && <div><dt>Due</dt><dd><time dateTime={ticket.dueDate}>{formatDate(ticket.dueDate)}</time></dd></div>}
-            </dl>
-          </div>
-          {expanded === ticket.key && <TicketDetails key={`${ticket.url}:${attempt}`} api={api} ticket={ticket}
-            cache={detailsCache.current} startRun={startRun} />}
-        </li>)}</ul>
+        <ul className="jira-list">{visible.map(ticket => {
+          const linked = runsByTicket.get(ticket.url.toLowerCase());
+          return <li key={ticket.key}>
+            <div className="jira-ticket">
+              <button type="button" className="jira-ticket-toggle" aria-expanded={expanded === ticket.key}
+                onClick={() => setExpanded(current => current === ticket.key ? undefined : ticket.key)}>
+                <ChevronDown size={16} aria-hidden="true" />
+                <span><strong>{ticket.key}</strong> {ticket.title}</span>
+              </button>
+              <a href={ticket.url} target="_blank" rel="noreferrer" aria-label={`Open ${ticket.key} in Jira`} title="Open in Jira"><ExternalLink size={16} /></a>
+              <dl className="jira-ticket-meta">
+                <div><dt>Status</dt><dd className="jira-status" data-category={ticket.statusCategory}>{ticket.status ?? 'Unknown'}</dd></div>
+                {ticket.priority && <div><dt>Priority</dt><dd>{ticket.priority}</dd></div>}
+                {ticket.issueType && <div><dt>Type</dt><dd>{ticket.issueType}</dd></div>}
+                <div><dt>Project</dt><dd>{ticket.project?.name ?? ticket.key.split('-')[0]}</dd></div>
+                {ticket.updated && <div><dt>Updated</dt><dd><time dateTime={ticket.updated}>{formatDate(ticket.updated)}</time></dd></div>}
+                {ticket.dueDate && <div><dt>Due</dt><dd><time dateTime={ticket.dueDate}>{formatDate(ticket.dueDate)}</time></dd></div>}
+              </dl>
+            </div>
+            {linked && <TicketRuns ticket={ticket.key} runs={linked} pullStatuses={pullStatuses} openRun={openRun} runStatus={runStatus} />}
+            {expanded === ticket.key && <TicketDetails key={`${ticket.url}:${attempt}`} api={api} ticket={ticket}
+              cache={detailsCache.current} startRun={startRun} />}
+          </li>;
+        })}</ul>
         {filtered.length > limit && <button className="secondary jira-more" type="button" onClick={() => setLimit(value => value + pageSize)}>Show more tickets</button>}
       </section>
     </>}

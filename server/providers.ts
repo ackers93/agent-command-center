@@ -5,7 +5,7 @@ import { homedir } from 'node:os';
 import { delimiter, dirname, join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { promisify } from 'node:util';
-import type { Agent, Log, Run } from '../src/types.ts';
+import type { Agent, Log, ModelChoice, Run } from '../src/types.ts';
 
 export const execute = promisify(execFile);
 export const providerEnv = { ...process.env };
@@ -73,6 +73,18 @@ function claudeStatus(output: string) {
   return { installed: true, auth: 'unknown' as const };
 }
 
+export async function antigravityModels(): Promise<ModelChoice[]> {
+  const executable = await findCli('agy');
+  if (!executable) return [];
+  try {
+    const { stdout } = await execute(executable, ['models'], { env: signedInEnv(), timeout: 10_000, maxBuffer: 128_000 });
+    return stdout.split('\n').flatMap(line => {
+      const model = /^([^\s-]\S*)\t+(.+)$/.exec(line.trim());
+      return model ? [{ id: model[1], label: model[2].trim() }] : [];
+    });
+  } catch { return []; }
+}
+
 export function signedInEnv() {
   const env = { ...providerEnv };
   for (const key of ['ANTHROPIC_API_KEY', 'ANTHROPIC_AUTH_TOKEN', 'OPENAI_API_KEY', 'CODEX_API_KEY', 'GEMINI_API_KEY', 'GOOGLE_API_KEY']) delete env[key];
@@ -130,7 +142,7 @@ export function invocation(run: Run, prompt: string, referencePaths: string[] = 
     '--allowed-mcp-server-names', run.mcps.map(server => server.name).join(',') || 'agent-village-no-servers'], env };
 }
 
-export type AgentEvent = { kind?: Exclude<Log['kind'], 'user'>; text?: string; sessionId?: string; title?: string; attention?: boolean; failed?: boolean };
+export type AgentEvent = { kind?: Exclude<Log['kind'], 'user'>; text?: string; sessionId?: string; title?: string; attention?: boolean; failed?: boolean; modelSelectionFailed?: boolean };
 type Json = Record<string, unknown>;
 const object = (value: unknown): Json => value && typeof value === 'object' ? value as Json : {};
 const string = (value: unknown) => typeof value === 'string' ? value : undefined;

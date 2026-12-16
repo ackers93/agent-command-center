@@ -11,8 +11,8 @@ import { createInterface } from 'node:readline';
 import { DatabaseSync } from 'node:sqlite';
 import { fileURLToPath } from 'node:url';
 import { z } from 'zod';
-import { agents, canBulkArchive, supportsModelSelection, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type SessionWorkspace, type State, type TrashItem } from '../src/types.ts';
-import { blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, signedInEnv, type AgentEvent } from './providers.ts';
+import { agents, canBulkArchive, defaultRepositoryPath, names, type Diff, type Log, type Mcp, type NativeLiveTurn, type NativeReview, type NativeTurn, type Project, type Run, type SessionWorkspace, type State, type TrashItem } from '../src/types.ts';
+import { antigravityModels, blocked, execute, findCli, interpret, invocation, nativeClaudeResume, providerEnv, providerStatus, signedInEnv, type AgentEvent } from './providers.ts';
 import { runGemini } from './gemini.ts';
 import { readNativeTitles, writeNativeTitle } from './native-titles.ts';
 import { loadNativeCatalog, mergeNativeCatalog } from './native-sessions.ts';
@@ -21,7 +21,7 @@ import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 import { importJiraIssue, jiraIssueLink, JiraIntakeError, listAssignedJiraIssues, listJiraIssues } from './jira.ts';
-import { githubPullRequest, GitHubReviewError, loadGitHubReview } from './github-review.ts';
+import { githubPullRequest, GitHubReviewError, loadGitHubPullStatus, loadGitHubReview } from './github-review.ts';
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
 import { chatImageStore, generatedFiles, maxUploadBytes } from './chat-images.ts';
@@ -198,8 +198,14 @@ for (const run of listRuns()) {
 }
 
 async function refreshProviders() {
-  providers = Object.fromEntries(await Promise.all(agents.map(async agent => [agent, await providerStatus(agent)]))) as State['providers'];
+  const refreshed = Object.fromEntries(await Promise.all(agents.map(async agent => [agent, await providerStatus(agent)]))) as State['providers'];
+  providers = refreshed;
   changed();
+  if (refreshed.gemini.backend === 'antigravity') void antigravityModels().then(models => {
+    if (providers !== refreshed || !models.length) return;
+    refreshed.gemini.models = models;
+    changed();
+  });
 }
 await refreshProviders();
 
@@ -621,10 +627,6 @@ app.delete('/api/mcps/:id', async req => {
 
 const modelSchema = z.string().trim().max(256).regex(/^(?:[^\s\p{Cc}-][^\s\p{Cc}]*)?$/u, 'Enter a model ID without spaces.').optional();
 
-function checkModel(agent: Run['agent'], model?: string) {
-  if (model && !supportsModelSelection(agent)) throw new AppError(400, 'Model selection is available for Claude and Codex.');
-}
-
 const sessionInput = z.object({
   model: modelSchema,
   agent: z.enum(agents), task: promptSchema, mcpIds: z.array(idSchema).max(32).default([]), references: referenceSchema,
@@ -662,7 +664,6 @@ const repositoryInput = sessionInput.extend({
 
 async function startSession(input: z.infer<typeof sessionInput>, repository?: z.infer<typeof repositoryInput>) {
   if (processes.size + preparing.size >= 3) throw new AppError(409, 'Three runs are already active. Try again when one finishes.');
-  checkModel(input.agent, input.model);
   const savedProject = repository?.projectId ? listProjects().find(candidate => candidate.id === repository.projectId) : undefined;
   if (repository?.projectId && !savedProject) throw new AppError(404, 'Project not found.');
   const mcps = listMcps().filter(server => input.mcpIds.includes(server.id));
@@ -796,6 +797,18 @@ app.get('/api/runs/:id/github-review', async (req, reply) => {
   }
 });
 
+app.get('/api/runs/:id/github-status', async (req, reply) => {
+  const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
+  const pull = run.githubPullRequest && githubPullRequest(run.githubPullRequest);
+  if (!pull || run.base === null) throw new AppError(404, 'Link a GitHub pull request to this run first.');
+  reply.header('Cache-Control', 'no-store');
+  try { return { ...await loadGitHubPullStatus(pull), url: pull.url }; }
+  catch (error) {
+    if (error instanceof GitHubReviewError) throw new AppError(502, error.message);
+    throw error;
+  }
+});
+
 app.get('/api/runs/:id/diff', async req => {
   const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   if (run.base === null) throw new AppError(409, 'This chat has no Git repository.');
@@ -898,6 +911,7 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
     let active: ActiveTurn | undefined;
     let permissionDenied = false;
     let signInRequired = false;
+    let modelError: string | undefined;
     function attach(child?: ChildProcess, cancel?: () => void) {
       active = { child, interruption: null, cancel };
       processes.set(id, active);
@@ -925,8 +939,8 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       preparing.delete(id);
       turn.status = active?.interruption ? 'stopped' : failed || permissionDenied ? 'failed' : 'completed';
       if (turn.status === 'failed') {
-        if (conflict) turn.notStarted = true;
-        turn.error = conflict?.message ?? (signInRequired ? 'Sign in to the original agent and try again.'
+        if (conflict || modelError) turn.notStarted = true;
+        turn.error = conflict?.message ?? modelError ?? (signInRequired ? 'Sign in to the original agent and try again.'
           : permissionDenied ? 'The agent needs a tool permission. Open the chat in its original agent to continue.'
             : 'The agent could not finish this follow-up. Check the saved chat before retrying.');
       }
@@ -950,9 +964,10 @@ app.post('/api/native-sessions/:id/follow-up', async (req, reply) => {
       const child = spawn(executable, args, { cwd: session.cwd, env, stdio: ['pipe', 'pipe', 'pipe'], detached: true });
       let completed = false;
       let failed = false;
-      const cancel = runGemini(child, { sessionId: session.sessionId, worktree: session.cwd, geminiBackend: session.geminiBackend, mcps: [] },
+      const cancel = runGemini(child, { sessionId: session.sessionId, worktree: session.cwd, geminiBackend: session.geminiBackend, mcps: [], model },
         request, env, event => {
           failed ||= !!event.failed;
+          if (event.modelSelectionFailed) modelError = event.text;
           permissionDenied ||= !!event.attention;
           if (event.sessionId) output.activity('Working…');
           if (event.kind === 'agent' && event.text) output.text('reply', event.text);
@@ -1109,7 +1124,6 @@ app.post('/api/runs/:id/follow-up', async req => {
   const id = idSchema.parse((req.params as { id: string }).id);
   const { prompt, references, model } = z.object({ prompt: promptSchema, references: referenceSchema, model: modelSchema }).parse(req.body);
   const initial = visibleRun(id);
-  checkModel(initial.agent, model);
   if (references.length) await resolveImages(initial.agent, references);
   const run = visibleRun(id);
   if (run.archivedAt) throw new AppError(409, 'Restore this session before continuing it.');
@@ -1149,7 +1163,6 @@ app.post('/api/runs/:id/stop', async req => {
 app.post('/api/runs/:id/redirect', async req => {
   const run = visibleRun(idSchema.parse((req.params as { id: string }).id));
   const { prompt, model } = z.object({ prompt: promptSchema, model: modelSchema }).parse(req.body);
-  checkModel(run.agent, model);
   const active = processes.get(run.id);
   if (!active || !run.sessionId || active.interruption) throw new AppError(409, 'Wait until the agent opens a session before interrupting.');
   active.interruption = 'redirect';
