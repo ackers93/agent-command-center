@@ -985,11 +985,52 @@ function NativeSessionDetail({ session, project, expand, activeTurn, reviews, re
   </div>;
 }
 
+function useRunLogs(runId: string, revision: number) {
+  const [entries, setEntries] = useState<Log[]>([]);
+  const [error, setError] = useState('');
+  const cursor = useRef(0);
+  useEffect(() => {
+    const controller = new AbortController();
+    async function read() {
+      try {
+        let batch: Log[];
+        do {
+          batch = await api<Log[]>(`/runs/${runId}/logs?after=${cursor.current}`, undefined, undefined, controller.signal);
+          if (controller.signal.aborted) return;
+          if (batch.length) {
+            cursor.current = batch[batch.length - 1].id;
+            setEntries(previous => [...previous, ...batch].slice(-600));
+          }
+        } while (batch.length === 250);
+        setError('');
+      } catch (error) {
+        if (!controller.signal.aborted) setError((error as Error).message);
+      }
+    }
+    void read();
+    return () => controller.abort();
+  }, [runId, revision]);
+  return { entries, error };
+}
+
+function RunLogEntries({ entries, agent, useReference }: {
+  entries: Log[]; agent: Agent; useReference?: (id: string) => void;
+}) {
+  return entries.map(entry => entry.kind === 'image' || entry.kind === 'reference'
+    ? <article key={entry.id} className={`event ${entry.kind === 'reference' ? 'user' : 'agent'}`}>
+      <span className="event-label">{entry.kind === 'reference' ? 'You' : 'Codex'}</span>
+      <ChatImage id={entry.text} reference={entry.kind === 'reference'} useReference={useReference} />
+    </article> : <article key={entry.id} className={`event ${entry.kind}`}>
+      <span className="event-label">{entry.kind === 'user' ? 'You' : entry.kind === 'agent' ? names[agent] : entry.kind === 'tool' ? 'Tool' : 'Runner'}</span>
+      <p>{entry.text.replace(/^SESSION_TITLE:[^\n]*(?:\n|$)/gmi, '').replace(/\bNEEDS_INPUT\s*:\s*/i, '').trim()}</p>
+    </article>);
+}
+
 function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName, geminiModels }: {
   run: Run; revision: number; tab: ActivityTab; setTab?: (tab: ActivityTab) => void; refresh: () => Promise<void>;
   attach?: () => void; repositoryName?: string; geminiModels?: ModelChoice[];
 }) {
-  const [entries, setEntries] = useState<Log[]>([]);
+  const { entries, error: logError } = useRunLogs(run.id, revision);
   const [diff, setDiff] = useState<Diff>();
   const [followup, setFollowup] = useState(run.queued ?? '');
   const [references, setReferences] = useState<Reference[]>([]);
@@ -997,7 +1038,6 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   const [error, setError] = useState('');
   const [diffError, setDiffError] = useState('');
   const [renaming, setRenaming] = useState(false);
-  const cursor = useRef(0);
   const timeline = useRef<HTMLDivElement>(null);
   const composer = useRef<HTMLTextAreaElement>(null);
   const reviewEndpoint = `/runs/${run.id}/github-review`;
@@ -1021,25 +1061,6 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
   }
 
   const followLatest = useRef(true);
-  useEffect(() => {
-    let disposed = false;
-    async function read() {
-      try {
-        let batch: Log[];
-        do {
-          batch = await api<Log[]>(`/runs/${run.id}/logs?after=${cursor.current}`);
-          if (disposed) break;
-          if (batch.length) {
-            const fresh = batch.filter(entry => entry.id > cursor.current);
-            cursor.current = Math.max(cursor.current, batch[batch.length - 1].id);
-            setEntries(previous => [...previous, ...fresh].slice(-600));
-          }
-        } while (batch.length === 250);
-      } catch (err) { if (!disposed) setError((err as Error).message); }
-    }
-    void read();
-    return () => { disposed = true; };
-  }, [run.id, revision]);
 
   async function loadDiff() {
     setDiffError('');
@@ -1112,14 +1133,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         followLatest.current = node.scrollHeight - node.scrollTop - node.clientHeight < 54;
       }}>
         {!grouped.length && <p className="muted">Waiting for the agent’s first update…</p>}
-        {grouped.map(entry => entry.kind === 'image' || entry.kind === 'reference'
-          ? <article key={entry.id} className={`event ${entry.kind === 'reference' ? 'user' : 'agent'}`}>
-            <span className="event-label">{entry.kind === 'reference' ? 'You' : 'Codex'}</span>
-            <ChatImage id={entry.text} reference={entry.kind === 'reference'} useReference={!run.archivedAt && !busy ? reuseImage : undefined} />
-          </article> : <article key={entry.id} className={`event ${entry.kind}`}>
-          <span className="event-label">{entry.kind === 'user' ? 'You' : entry.kind === 'agent' ? names[run.agent] : entry.kind === 'tool' ? 'Tool' : 'Runner'}</span>
-          <p>{entry.text.replace(/^SESSION_TITLE:[^\n]*(?:\n|$)/gmi, '').replace(/\bNEEDS_INPUT\s*:\s*/i, '').trim()}</p>
-        </article>)}
+        <RunLogEntries entries={grouped} agent={run.agent} useReference={!run.archivedAt && !busy ? reuseImage : undefined} />
       </div> : tab === 'github' ? <GitHubReviewPanel linkedUrl={run.githubPullRequest} archived={!!run.archivedAt}
         load={loadReview} link={linkReview} draft={draftReview} /> : <div className="diff-panel">
         <div className="diff-header"><div><strong>Working tree changes</strong><small title={run.worktree}>{run.worktree}</small></div>
@@ -1131,7 +1145,7 @@ function RunDetail({ run, revision, tab, setTab, refresh, attach, repositoryName
         {diff?.patch && <DiffPatch patch={diff.patch} />}
         {diff?.truncated && <p className="muted">This preview is trimmed. Open the checkout to see the full diff.</p>}
       </div>}
-      {error && <p role="alert" className="error">{error}</p>}
+      {(error || logError) && <p role="alert" className="error">{error || logError}</p>}
       {run.archivedAt ? <div className="session-actions">
         <span className="muted">Archived session</span>
         <button className="secondary" disabled={busy} onClick={() => void act('', { archived: false }, 'PATCH')}><ArchiveRestore size={16} /> Restore</button>
@@ -1353,9 +1367,31 @@ function ApplyComparisonDialog({ comparison, agent, onClose, onApplied }: {
   </Modal>;
 }
 
-function ComparisonSide({ agent, run, result, checkedAt, openRun, selectApply, checking }: {
+function ComparisonRunLog({ run, revision }: { run: Run; revision: number }) {
+  const { entries, error } = useRunLogs(run.id, revision);
+  const timeline = useRef<HTMLDivElement>(null);
+  const followLatest = useRef(true);
+  useEffect(() => {
+    if (timeline.current && followLatest.current) timeline.current.scrollTop = timeline.current.scrollHeight;
+  }, [entries]);
+
+  return <section className="comparison-run-log">
+    <h3>Run log</h3>
+    {error && <p className="error" role="alert">{error}</p>}
+    <div className="timeline" ref={timeline} role="region" tabIndex={0} aria-label={`${names[run.agent]} run log`}
+      onScroll={event => {
+        const node = event.currentTarget;
+        followLatest.current = node.scrollHeight - node.scrollTop - node.clientHeight < 54;
+      }}>
+      {!entries.length && !error && <p className="muted">{run.status === 'running' ? 'Waiting for the first update…' : 'No log entries yet.'}</p>}
+      <RunLogEntries entries={entries} agent={run.agent} />
+    </div>
+  </section>;
+}
+
+function ComparisonSide({ agent, run, revision, result, checkedAt, openRun, selectApply, checking }: {
   agent: ComparisonAgent; run?: Run; result?: CommandSmokeResult; checkedAt?: number; openRun: (run: Run) => void;
-  selectApply: (agent: ComparisonAgent) => void; checking: boolean;
+  selectApply: (agent: ComparisonAgent) => void; checking: boolean; revision: number;
 }) {
   return <section className="panel comparison-side" aria-label={names[agent]}>
     <div className="panel-head"><div><AgentIcon agent={agent} small /><h2>{names[agent]}</h2>
@@ -1369,12 +1405,14 @@ function ComparisonSide({ agent, run, result, checkedAt, openRun, selectApply, c
     <div className="comparison-side-body">
       {run ? <p className="muted"><strong>{run.model || 'Provider default'}</strong> · <code>{run.worktree}</code></p>
         : <p className="muted">This run is in Trash.</p>}
+      {run && <ComparisonRunLog key={run.id} run={run} revision={revision} />}
       <h3>Smoke test</h3>
       {result ? <>
         <StatusChip status={result.passed ? 'review' : 'failed'} label={result.passed ? 'Passed' : 'Failed'} />
         <p>{result.detail} <span className="muted">{(result.durationMs / 1000).toFixed(1)}s</span></p>
         {checkedAt && <p className="muted">Checked {new Date(checkedAt).toLocaleString()}</p>}
-        {result.output && <details className="comparison-output"><summary>Command output</summary><pre>{result.output}</pre></details>}
+        {result.output && <details className="comparison-output" open><summary>Command output</summary><pre tabIndex={0}
+          aria-label={`${names[agent]} smoke test output`}>{result.output}</pre></details>}
         {result.truncated && <p className="muted">Showing the end of the command output.</p>}
       </> : <p className="muted">No smoke test result yet.</p>}
       {run && (run.status === 'running' ? <p className="muted">Changes will appear when this turn ends.</p> : <ComparisonDiff run={run} />)}
@@ -1382,8 +1420,8 @@ function ComparisonSide({ agent, run, result, checkedAt, openRun, selectApply, c
   </section>;
 }
 
-function ComparisonDetail({ comparison, runs, openRun, refresh }: {
-  comparison: State['comparisons'][number]; runs: Run[]; openRun: (run: Run) => void; refresh: () => Promise<void>;
+function ComparisonDetail({ comparison, runs, revision, openRun, refresh }: {
+  comparison: State['comparisons'][number]; runs: Run[]; revision: number; openRun: (run: Run) => void; refresh: () => Promise<void>;
 }) {
   const [smoke, setSmoke] = useState<ComparisonSmoke | null>();
   const [saving, setSaving] = useState(false);
@@ -1444,7 +1482,7 @@ function ComparisonDetail({ comparison, runs, openRun, refresh }: {
       {error && <p className="error" role="alert">{error}</p>}
     </section>
     <div className="comparison-columns">
-      {comparisonAgents.map(agent => <ComparisonSide key={agent} agent={agent} run={pair[agent]} result={smoke?.results[agent]}
+      {comparisonAgents.map(agent => <ComparisonSide key={agent} agent={agent} run={pair[agent]} revision={revision} result={smoke?.results[agent]}
         checkedAt={smoke?.at} openRun={openRun} selectApply={setApplyAgent} checking={checking} />)}
     </div>
     {applyAgent && <ApplyComparisonDialog comparison={comparison} agent={applyAgent} onClose={() => setApplyAgent(undefined)}
@@ -1772,7 +1810,7 @@ function App() {
                   {data.projects.find(project => project.id === item.projectId)?.name} · {item.task.split('\n')[0].slice(0, 75)} · {new Date(item.created).toLocaleString()}
                 </option>)}
               </select></label>
-              <ComparisonDetail key={comparison.id} comparison={comparison} runs={data.runs} openRun={openRun} refresh={refresh} />
+              <ComparisonDetail key={comparison.id} comparison={comparison} runs={data.runs} revision={revision} openRun={openRun} refresh={refresh} />
             </> : <section className="panel"><div className="empty"><span className="empty-icon"><Columns2 size={22} /></span>
               <strong>No comparisons yet</strong><p>Start Claude and Codex in separate worktrees to compare their changes and smoke tests.</p></div></section>}
           </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}

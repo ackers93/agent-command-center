@@ -179,6 +179,10 @@ same commit in separate worktrees. Open either run to follow its activity or
 send a follow-up. The comparison shows each worktree’s changes from the
 starting commit.
 
+Each comparison column shows the agent’s live run log, including replies,
+tool activity, and runner messages. Smoke test command output is expanded
+under the result for each agent.
+
 Once both agents have finished their turns, enter a program and its arguments
 to run the same smoke check in both worktrees. For example, enter `npm` as the
 program and `test` as an argument. Enter one argument per line. Commands run
