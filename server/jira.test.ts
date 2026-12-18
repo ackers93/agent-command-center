@@ -103,7 +103,7 @@ test('browses and imports tickets using the active Atlassian CLI site', async ()
   const { tmpdir } = await import('node:os');
   const { delimiter, join } = await import('node:path');
   const { providerEnv } = await import('./providers.ts');
-  const { importJiraIssue, listAssignedJiraIssues, listJiraIssues } = await import('./jira.ts');
+  const { importJiraIssue, listAssignedJiraIssues, listJiraIssues, listJiraCatchUp } = await import('./jira.ts');
   const directory = await mkdtemp(join(tmpdir(), 'village-acli-'));
   const originalPath = providerEnv.PATH;
   try {
@@ -113,7 +113,16 @@ if (product !== 'jira') process.exit(1);
 const issue = { key: 'UI-123', fields: { summary: 'Update UI', status: { name: 'Open' },
   description: 'Description from Jira', customfield_55: 'Acceptance from Jira' } };
 if (command === 'auth' && action === 'status') console.log('Site: team.atlassian.net');
-else if (command === 'workitem' && action === 'search' && args.includes('--paginate')) {
+else if (command === 'workitem' && action === 'search' && args.some(x => x.includes('updated >= -30d'))) {
+  console.log(JSON.stringify([issue]));
+} else if (command === 'workitem' && action === 'view' && args.includes('summary,status,updated,assignee,comment,labels')) {
+  const now = new Date().toISOString();
+  console.log(JSON.stringify({ ...issue, fields: { ...issue.fields, status: { name: 'QA Failed' }, updated: now, assignee: { accountId: 'me' }, comment: { comments: [
+    { id: '1', body: 'Fix the empty state', created: now, author: { accountId: 'qa', displayName: 'QA' } },
+    { id: '2', body: 'My update', created: now, author: { accountId: 'me' } },
+    { id: '3', body: 'Old comment', created: '2020-01-01T00:00:00Z' },
+  ] } } }));
+} else if (command === 'workitem' && action === 'search' && args.includes('--paginate')) {
   if (args.includes('--limit') || args[args.indexOf('--jql') + 1] !== 'assignee = currentUser() ORDER BY updated DESC, key ASC'
       || args[args.indexOf('--fields') + 1] !== 'key,summary,status,priority,issuetype') process.exit(1);
   console.log(JSON.stringify([issue, { key: 'UI-124', fields: { summary: 'Completed', status: { name: 'Done', statusCategory: { key: 'done' } } } }]));
@@ -130,6 +139,9 @@ else if (command === 'workitem' && action === 'search' && args.includes('--pagin
     }]);
     const assigned = await listAssignedJiraIssues(directory);
     assert.deepEqual(assigned.map(({ key, statusCategory }) => [key, statusCategory]), [['UI-123', undefined], ['UI-124', 'done']]);
+    const catchUp = await listJiraCatchUp(directory);
+    assert.deepEqual(catchUp.map(item => [item.kind, item.body]), [['QA Failed', 'Current Jira status: QA Failed'], ['Jira comment', 'Fix the empty state']]);
+    assert.match(catchUp[1].url, /focusedCommentId=1$/);
     const pending = importJiraIssue(directory, ticket);
     assert.equal(importJiraIssue(directory, ticket), pending);
     const draft = await pending;

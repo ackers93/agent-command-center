@@ -328,3 +328,67 @@ export async function listAssignedJiraIssues(data: string): Promise<JiraAssigned
   const raw = await acliJson(['search', '--jql', assignedJql, '--fields', 'key,summary,status,priority,issuetype', '--paginate'], true);
   return assignedTickets(raw, connection.site);
 }
+
+const catchUpJql = 'assignee = currentUser() AND (updated >= -30d OR statusCategory != Done) ORDER BY updated DESC';
+const catchUpFields = 'summary,status,updated,assignee,comment,labels';
+const catchUpIssues = z.array(z.object({
+  key: z.string().regex(issueKey),
+  fields: z.object({ summary: z.string(), status: z.object({ name: z.string() }).nullish(), updated: z.string().nullish(),
+    assignee: z.object({ accountId: z.string().optional() }).nullish(), labels: z.array(z.string()).nullish(),
+    comment: z.object({ comments: z.array(z.object({ id: z.string(), body: z.unknown(), created: z.string(), updated: z.string().optional(),
+      author: z.object({ accountId: z.string().optional(), displayName: z.string().optional() }).nullish() })) }).nullish(),
+  }),
+}));
+
+function jiraCatchUpItems(raw: unknown, site: string): import('../src/types.ts').CatchUpItem[] {
+  const result = catchUpIssues.safeParse(raw);
+  if (!result.success) throw new JiraIntakeError(502, 'Jira returned unexpected catch-up data.');
+  const items: import('../src/types.ts').CatchUpItem[] = [];
+  const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
+  for (const { key, fields } of result.data) {
+    const url = `https://${site}/browse/${key}`;
+    const common = { source: 'jira' as const, title: fields.summary, reference: key, contextUrl: url };
+    const status = fields.status?.name ?? '';
+    const qaFailed = fields.labels?.some(label => /^qa[-_ ]?failed$/i.test(label));
+    if ((qaFailed || /\b(?:qa|test(?:ing)?)\s*[-_ ]*fail(?:ed|ure)?\b|\bfailed\s*[-_ ]*(?:qa|test(?:ing)?)\b|\b(?:returned|reopened|rejected)\b/i.test(status)) && fields.updated) {
+      items.push({ ...common, id: `jira:${site}:${key}:status`, kind: qaFailed ? 'QA failed' : status, url, updated: fields.updated, body: `Current Jira status: ${status}${qaFailed ? " · qa-failed label" : ""}` });
+    }
+    for (const comment of fields.comment?.comments ?? []) {
+      const updated = comment.updated ?? comment.created;
+      if (Date.parse(updated) < cutoff || (fields.assignee?.accountId && fields.assignee.accountId === comment.author?.accountId)) continue;
+      items.push({ ...common, id: `jira:${site}:${key}:comment:${comment.id}`, kind: 'Jira comment', url: `${url}?focusedCommentId=${encodeURIComponent(comment.id)}`,
+        updated, author: comment.author?.displayName, body: excerpt(jiraText(comment.body), 8000) });
+    }
+  }
+  return items;
+}
+
+export async function listJiraCatchUp(data: string): Promise<import('../src/types.ts').CatchUpItem[]> {
+  const connection = await configuredJira(data);
+  if (!connection.settings) {
+    // ACLI's search command restricts updated and comment fields, but view supports both.
+    const raw = await acliJson(['search', '--jql', catchUpJql, '--fields', 'key,summary,status,assignee,labels', '--paginate'], true);
+    const tickets = ticketList.safeParse(raw);
+    if (!tickets.success) throw new JiraIntakeError(502, 'Jira returned an unexpected catch-up ticket list.');
+    const items: import('../src/types.ts').CatchUpItem[] = [];
+    for (let start = 0; start < tickets.data.length; start += 6) {
+      const details = await Promise.all(tickets.data.slice(start, start + 6).map(ticket =>
+        acliJson(['view', ticket.key, '--fields', catchUpFields], true)));
+      items.push(...jiraCatchUpItems(details, connection.site));
+    }
+    return items;
+  }
+  const endpoint = jiraEndpoint(connection.settings, 'search/jql');
+  endpoint.search = new URLSearchParams({ jql: catchUpJql, fields: catchUpFields, maxResults: '100' }).toString();
+  const items: import('../src/types.ts').CatchUpItem[] = [];
+  const seen = new Set<string>();
+  for (;;) {
+    const raw = await jiraRequest(endpoint, connection.settings, fetch);
+    const page = z.object({ issues: z.unknown(), nextPageToken: z.string().optional(), isLast: z.boolean().optional() }).parse(raw);
+    items.push(...jiraCatchUpItems(page.issues, connection.site));
+    if (page.isLast || (!page.nextPageToken && page.isLast !== false)) return items;
+    if (!page.nextPageToken || seen.has(page.nextPageToken)) throw new JiraIntakeError(502, 'Jira did not return the next catch-up page.');
+    seen.add(page.nextPageToken);
+    endpoint.searchParams.set('nextPageToken', page.nextPageToken);
+  }
+}

@@ -757,3 +757,28 @@ legend { margin-bottom: 5px; }
 .compact-model input:not([type=hidden]) { width: 125px; }
 .compact-references { display: contents; }
 .compact-references > :not(label) { order: 1; width: 100%; }
+
+.catch-up-summary { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 8px; margin-bottom: 12px; }
+.catch-up-stat { display: grid; text-align: left; padding: 10px 14px; gap: 2px; }
+.catch-up-stat span { color: var(--muted); }
+.catch-up-stat strong { font-size: 30px; }
+.catch-up-stat[aria-pressed="true"], .catch-up-tabs button[aria-pressed="true"] { border-color: var(--ink); background: var(--inset); }
+.catch-up-panel { padding: 12px; }
+.catch-up-filters { display: flex; justify-content: space-between; flex-wrap: wrap; gap: 8px; margin-bottom: 12px; }
+.catch-up-tabs, .catch-up-actions { display: flex; gap: 6px; flex-wrap: wrap; align-items: center; }
+.catch-up-filters input { min-width: 0; max-width: 100%; }
+.catch-up-list { list-style: none; padding: 0; margin: 0; display: grid; gap: 8px; }
+.catch-up-list > li { padding: 12px; border: 1px solid var(--line); background: var(--plate); border-radius: 5px 2px; min-width: 0; }
+.catch-up-item-meta { display: flex; flex-wrap: wrap; align-items: center; gap: 6px 10px; font-size: 14px; margin-bottom: 8px; }
+.catch-up-item-meta time { margin-left: auto; color: var(--muted); }
+.catch-up-source { border-radius: 3px; padding: 2px 6px; background: var(--quiet-bg); color: var(--quiet); font-weight: 700; }
+.catch-up-source[data-source="jira"] { background: var(--working-bg); color: var(--working); }
+.catch-up-item-main { display: grid; grid-template-columns: minmax(0, 1fr) auto; gap: 12px; align-items: start; }
+.catch-up-title { color: var(--ink); font-weight: 700; overflow-wrap: anywhere; }
+.catch-up-title svg { display: inline; vertical-align: middle; }
+.catch-up-author { margin-top: 4px; font-size: 14px; }
+.catch-up-body { margin-top: 7px; white-space: pre-wrap; overflow-wrap: anywhere; }
+.catch-up-body.preview { display: -webkit-box; -webkit-line-clamp: 3; -webkit-box-orient: vertical; overflow: hidden; }
+.catch-up-actions { justify-content: flex-end; }
+.catch-up-empty, .catch-up-note { padding: 12px 0; }
+@media (max-width: 760px) { .catch-up-item-main { grid-template-columns: 1fr; } .catch-up-actions { justify-content: flex-start; } .catch-up-item-meta time { margin-left: 0; } }

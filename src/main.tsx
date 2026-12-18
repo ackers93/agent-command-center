@@ -18,8 +18,11 @@ import { backgroundSmokePlan, dashboardSmokePlan, type SmokeResult } from './smo
 import { GitHubReviewPanel } from './github-review.tsx';
 import { Backgrounds } from './backgrounds.tsx';
 import { JiraAssigned } from './jira-assigned.tsx';
+import { CatchUp, catchUpTask, restoreDone, catchUpStorageKey } from './catch-up.tsx';
+import type { CatchUpItem } from './types.ts';
+const loadCatchUp = (source: CatchUpItem['source'], signal: AbortSignal) => api<CatchUpItem[]>(`/catch-up/${source}`, undefined, undefined, signal);
 
-type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke' | 'jira' | 'comparisons';
+type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke' | 'jira' | 'comparisons' | 'catch-up';
 type Dialog = 'run' | 'chat' | 'attach' | 'project' | 'mcp' | 'comparison';
 type ActivityTab = 'activity' | 'diff' | 'github';
 type Placement = 'replace' | 'above';
@@ -51,6 +54,7 @@ const jiraRunInstructions = '\n\nRun instructions\n';
 const nav = [
   { id: 'overview', label: 'Overview', icon: House },
   { id: 'inbox', label: 'Inbox', icon: Inbox },
+  { id: 'catch-up', label: 'Catch up', icon: Bell },
   { id: 'runs', label: 'Sessions', icon: Activity },
   { id: 'connections', label: 'MCP Connections', icon: Plug },
   { id: 'projects', label: 'Projects', icon: FolderGit2 },
@@ -1563,6 +1567,11 @@ function App() {
   const [attachRunId, setAttachRunId] = useState<string>();
   const [comparisonId, setComparisonId] = useState<string>();
   const [dialog, setDialog] = useState<Dialog>();
+  const [catchUpDraft, setCatchUpDraft] = useState<CatchUpItem>();
+  const [catchUpDone, setCatchUpDone] = useState(restoreDone);
+  useEffect(() => {
+    try { localStorage.setItem(catchUpStorageKey, JSON.stringify(catchUpDone)); } catch { /* Retain state in memory. */ }
+  }, [catchUpDone]);
   const [jiraRunTicket, setJiraRunTicket] = useState<JiraIssueDraft>();
   const [chosenAgent, setChosenAgent] = useState<Agent>('codex');
   const [references, setReferences] = useState<Reference[]>([]);
@@ -1701,7 +1710,8 @@ function App() {
   }, [data]);
 
   function showDialog(name: Dialog) { setError(''); setDialog(name); }
-  function newSession(mode: 'run' | 'chat', ticket?: JiraIssueDraft) {
+  function newSession(mode: 'run' | 'chat', ticket?: JiraIssueDraft, item?: CatchUpItem) {
+    setCatchUpDraft(item);
     setJiraRunTicket(ticket);
     setReferences([]);
     setChosenAgent(agents.find(candidate => data?.providers[candidate]?.auth === 'signed-in') ?? 'codex');
@@ -1710,6 +1720,7 @@ function App() {
   function closeDialog() {
     if (busy) return;
     setJiraRunTicket(undefined);
+    setCatchUpDraft(undefined);
     setDialog(undefined);
     setError('');
   }
@@ -1752,7 +1763,8 @@ function App() {
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? {
             repositoryPath: form.get('path'), workspaceMode: form.get('workspaceMode'), allowGitWrites: form.has('allowGitWrites'),
-            jiraIssueUrl: ticket?.url,
+            jiraIssueUrl: ticket?.url ?? (catchUpDraft?.source === 'jira' ? catchUpDraft.contextUrl : undefined),
+            githubPullRequestUrl: catchUpDraft?.source === 'github' && /\/pull\/\d+$/.test(catchUpDraft.contextUrl ?? '') ? catchUpDraft.contextUrl : undefined,
           } : {}),
           model: form.get('model') ?? undefined,
           task: ticket ? ticket.task + jiraRunInstructions + (instructions || 'Implement this Jira ticket in the selected repository.') : task,
@@ -1760,6 +1772,8 @@ function App() {
         });
         await refresh();
         setJiraRunTicket(undefined);
+        if (catchUpDraft) setCatchUpDone(previous => ({ ...previous, [catchUpDraft.id]: catchUpDraft.updated }));
+        setCatchUpDraft(undefined);
         setDialog(undefined);
         openRun(run, form.get('placement') === 'replace' ? 'replace' : 'above');
       }
@@ -1898,7 +1912,7 @@ function App() {
               <ComparisonDetail key={comparison.id} comparison={comparison} runs={data.runs} revision={revision} openRun={openRun} refresh={refresh} />
             </> : <section className="panel"><div className="empty"><span className="empty-icon"><Columns2 size={22} /></span>
               <strong>No comparisons yet</strong><p>Start Claude and Codex in separate worktrees to compare their changes and smoke tests.</p></div></section>}
-          </> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}
+          </> : data && page === 'catch-up' ? <CatchUp load={loadCatchUp} draft={item => newSession('run', undefined, item)} done={catchUpDone} setDone={setCatchUpDone} /> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}
             runStatus={run => <StatusChip status={run.status} label={runStatusLabel(run)} />}
             startRun={data ? ticket => newSession('run', ticket) : undefined} /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>
@@ -1947,7 +1961,7 @@ function App() {
             {data.providers[agent].installed ? <>Sign in with <code>{listings[agent].command}</code> and refresh agent status.</>
               : <>{listings[agent].setup}, then refresh agent status.</>}</p>)}
         </> : <>
-          {dialog === 'run' && !jiraRunTicket && <button type="button" className="secondary" disabled={busy} onClick={() => showDialog('comparison')}>
+          {dialog === 'run' && !jiraRunTicket && !catchUpDraft && <button type="button" className="secondary" disabled={busy} onClick={() => showDialog('comparison')}>
             <Columns2 size={17} /> Compare Claude + Codex
           </button>}
           {jiraRunTicket && <p className="jira-run-ticket"><a href={jiraRunTicket.url} target="_blank" rel="noreferrer">{jiraRunTicket.key}</a> {jiraRunTicket.title}</p>}
@@ -1965,7 +1979,7 @@ function App() {
             <RunWorkspaceField agent={chosenAgent} />
           </>}
           <label>{jiraRunTicket ? <>Additional instructions <span className="muted">(optional)</span></> : dialog === 'run' ? 'Task' : 'Message'}
-            <textarea name="task" rows={4} maxLength={jiraRunTicket ? runTaskLimit - jiraRunTicket.task.length - jiraRunInstructions.length : runTaskLimit}
+            <textarea name="task" rows={catchUpDraft ? 8 : 4} defaultValue={catchUpDraft ? catchUpTask(catchUpDraft) : undefined} maxLength={jiraRunTicket ? runTaskLimit - jiraRunTicket.task.length - jiraRunInstructions.length : runTaskLimit}
               placeholder={jiraRunTicket ? 'Add context or ask for a specific approach…' : dialog === 'run' ? 'Describe what the agent should do…' : `Message ${names[chosenAgent]}…`}
               required={!jiraRunTicket} autoFocus onKeyDown={dialog === 'chat' ? submitMessageOnEnter : undefined} /></label>
           {chosenAgent === 'codex' && <ReferencePicker value={references} change={setReferences} disabled={busy} />}

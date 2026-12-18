@@ -113,3 +113,8 @@ export type JiraAssignedTicket = JiraTicketSummary & {
   updated?: string;
   dueDate?: string;
 };
+
+export type CatchUpItem = {
+  id: string; source: 'jira' | 'github'; kind: string; title: string; reference: string;
+  url: string; updated: string; author?: string; body?: string; contextUrl?: string;
+};
