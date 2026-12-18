@@ -18,8 +18,9 @@ import { backgroundSmokePlan, dashboardSmokePlan, type SmokeResult } from './smo
 import { GitHubReviewPanel } from './github-review.tsx';
 import { Backgrounds } from './backgrounds.tsx';
 import { JiraAssigned } from './jira-assigned.tsx';
-import { CatchUp, catchUpTask, restoreDone, catchUpStorageKey } from './catch-up.tsx';
-import type { CatchUpItem } from './types.ts';
+import { CatchUp, catchUpTask, catchUpPullUrl, restoreDone, catchUpStorageKey } from './catch-up.tsx';
+import type { CatchUpItem, CatchUpRelations, CatchUpTicketPullLink } from './types.ts';
+const loadCatchUpRelations = (tickets: string[], pulls: string[], commentLinks: CatchUpTicketPullLink[], signal: AbortSignal) => api<CatchUpRelations>('/catch-up/related', { tickets, pulls, commentLinks }, undefined, signal);
 const loadCatchUp = (source: CatchUpItem['source'], signal: AbortSignal) => api<CatchUpItem[]>(`/catch-up/${source}`, undefined, undefined, signal);
 
 type Page = 'overview' | 'inbox' | 'runs' | 'connections' | 'projects' | 'trash' | 'smoke' | 'jira' | 'comparisons' | 'catch-up';
@@ -1763,8 +1764,8 @@ function App() {
         const run = await api<Run>(dialog === 'chat' ? '/chats' : '/runs', {
           agent: chosenAgent, ...(dialog === 'run' ? {
             repositoryPath: form.get('path'), workspaceMode: form.get('workspaceMode'), allowGitWrites: form.has('allowGitWrites'),
-            jiraIssueUrl: ticket?.url ?? (catchUpDraft?.source === 'jira' ? catchUpDraft.contextUrl : undefined),
-            githubPullRequestUrl: catchUpDraft?.source === 'github' && /\/pull\/\d+$/.test(catchUpDraft.contextUrl ?? '') ? catchUpDraft.contextUrl : undefined,
+            jiraIssueUrl: ticket?.url ?? catchUpDraft?.jiraTicketUrl ?? (catchUpDraft?.source === 'jira' ? catchUpDraft.contextUrl : undefined),
+            githubPullRequestUrl: catchUpPullUrl(catchUpDraft),
           } : {}),
           model: form.get('model') ?? undefined,
           task: ticket ? ticket.task + jiraRunInstructions + (instructions || 'Implement this Jira ticket in the selected repository.') : task,
@@ -1912,7 +1913,7 @@ function App() {
               <ComparisonDetail key={comparison.id} comparison={comparison} runs={data.runs} revision={revision} openRun={openRun} refresh={refresh} />
             </> : <section className="panel"><div className="empty"><span className="empty-icon"><Columns2 size={22} /></span>
               <strong>No comparisons yet</strong><p>Start Claude and Codex in separate worktrees to compare their changes and smoke tests.</p></div></section>}
-          </> : data && page === 'catch-up' ? <CatchUp load={loadCatchUp} draft={item => newSession('run', undefined, item)} done={catchUpDone} setDone={setCatchUpDone} /> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}
+          </> : data && page === 'catch-up' ? <CatchUp load={loadCatchUp} loadRelations={loadCatchUpRelations} draft={item => newSession('run', undefined, item)} done={catchUpDone} setDone={setCatchUpDone} /> : page === 'smoke' ? <SmokePanel /> : page === 'jira' ? <JiraAssigned api={api} runs={data?.runs} openRun={openRun}
             runStatus={run => <StatusChip status={run.status} label={runStatusLabel(run)} />}
             startRun={data ? ticket => newSession('run', ticket) : undefined} /> : data && page === 'trash' ? <>
             <div className="page-heading"><div><h1>Trash</h1><p>Restore projects and chats to the dashboard.</p></div>

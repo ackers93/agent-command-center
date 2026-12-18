@@ -22,7 +22,7 @@ import { claudeOutput, CodexChatInUse, streamCodexTurn, type NativeOutput } from
 import { recordedNativeDiff, snapshotNativeWorktree } from './native-diff.ts';
 import { completeProjectFolders, defaultPickerDirectory, discoverRepositories, expandHome } from './project-folders.ts';
 import { importJiraIssue, jiraIssueLink, JiraIntakeError, listAssignedJiraIssues, listJiraIssues, listJiraCatchUp } from './jira.ts';
-import { githubPullRequest, GitHubReviewError, loadGitHubPullStatus, loadGitHubReview, listGitHubCatchUp } from './github-review.ts';
+import { githubPullRequest, GitHubReviewError, loadGitHubPullStatus, loadGitHubReview, listGitHubCatchUp, loadCatchUpRelations } from './github-review.ts';
 import { smokeTest } from './smoke.ts';
 import { smokePlan } from './smoke-plan.ts';
 import { ApplyRunError, branchCheckouts, reviewRunPatch } from './apply-run.ts';
@@ -764,6 +764,21 @@ app.get('/api/catch-up/:source', async (req, reply) => {
     if (error instanceof GitHubReviewError) throw new AppError(502, error.message);
     throw error;
   }
+});
+
+app.post('/api/catch-up/related', async (req, reply) => {
+  const { tickets, pulls, commentLinks } = z.object({
+    tickets: z.array(z.string().max(2048).refine(url => !!jiraIssueLink(url))).max(500),
+    pulls: z.array(z.string().max(2048).refine(url => !!githubPullRequest(url))).max(500),
+    commentLinks: z.array(z.object({ ticket: z.string().max(2048).refine(url => !!jiraIssueLink(url)),
+      pull: z.string().max(2048).refine(url => !!githubPullRequest(url)) })).max(500).default([]),
+  }).parse(req.body);
+  reply.header('Cache-Control', 'no-store');
+  const canonicalTickets = [...new Map(tickets.map(url => {
+    const ticket = jiraIssueLink(url)!;
+    return [ticket.url, ticket] as const;
+  })).values()];
+  return loadCatchUpRelations(canonicalTickets, pulls, listRuns(), commentLinks.map(link => ({ ticket: jiraIssueLink(link.ticket)!.url, pull: githubPullRequest(link.pull)!.url })));
 });
 
 app.get('/api/jira/issues', async (req, reply) => {

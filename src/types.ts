@@ -117,4 +117,17 @@ export type JiraAssignedTicket = JiraTicketSummary & {
 export type CatchUpItem = {
   id: string; source: 'jira' | 'github'; kind: string; title: string; reference: string;
   url: string; updated: string; author?: string; body?: string; contextUrl?: string;
+  jiraStatus?: string; jiraStatusCategory?: string; jiraTicketUrl?: string; relatedPulls?: CatchUpPull[];
+  currentAction?: 'review' | 'changes' | 'checks';
+};
+
+export type CatchUpPull = {
+  url: string; title?: string; headRefName?: string; updated?: string;
+  status?: GitHubPullStatus;
+  viewerIsAuthor?: boolean; createdAt?: string; lastCommitAt?: string; checkState?: string; autoMerge?: boolean;
+  matchedBy?: 'run' | 'jiraComment' | 'titleOrBranch' | 'description';
+};
+export type CatchUpTicketPullLink = { ticket: string; pull: string };
+export type CatchUpRelations = {
+  pullsByTicket: Record<string, CatchUpPull[]>; pullsByUrl?: Record<string, CatchUpPull>; errors: string[];
 };

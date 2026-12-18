@@ -333,7 +333,7 @@ const catchUpJql = 'assignee = currentUser() AND (updated >= -30d OR statusCateg
 const catchUpFields = 'summary,status,updated,assignee,comment,labels';
 const catchUpIssues = z.array(z.object({
   key: z.string().regex(issueKey),
-  fields: z.object({ summary: z.string(), status: z.object({ name: z.string() }).nullish(), updated: z.string().nullish(),
+  fields: z.object({ summary: z.string(), status: z.object({ name: z.string(), statusCategory: z.object({ key: z.string() }).nullish() }).nullish(), updated: z.string().nullish(),
     assignee: z.object({ accountId: z.string().optional() }).nullish(), labels: z.array(z.string()).nullish(),
     comment: z.object({ comments: z.array(z.object({ id: z.string(), body: z.unknown(), created: z.string(), updated: z.string().optional(),
       author: z.object({ accountId: z.string().optional(), displayName: z.string().optional() }).nullish() })) }).nullish(),
@@ -347,11 +347,14 @@ function jiraCatchUpItems(raw: unknown, site: string): import('../src/types.ts')
   const cutoff = Date.now() - 30 * 24 * 60 * 60 * 1000;
   for (const { key, fields } of result.data) {
     const url = `https://${site}/browse/${key}`;
-    const common = { source: 'jira' as const, title: fields.summary, reference: key, contextUrl: url };
+    const common = { source: 'jira' as const, title: fields.summary, reference: key, contextUrl: url, jiraStatus: fields.status?.name, jiraStatusCategory: fields.status?.statusCategory?.key };
     const status = fields.status?.name ?? '';
     const qaFailed = fields.labels?.some(label => /^qa[-_ ]?failed$/i.test(label));
-    if ((qaFailed || /\b(?:qa|test(?:ing)?)\s*[-_ ]*fail(?:ed|ure)?\b|\bfailed\s*[-_ ]*(?:qa|test(?:ing)?)\b|\b(?:returned|reopened|rejected)\b/i.test(status)) && fields.updated) {
+    const returned = qaFailed || /\b(?:qa|test(?:ing)?)\s*[-_ ]*fail(?:ed|ure)?\b|\bfailed\s*[-_ ]*(?:qa|test(?:ing)?)\b|\b(?:returned|reopened|rejected)\b/i.test(status);
+    if (returned && fields.updated) {
       items.push({ ...common, id: `jira:${site}:${key}:status`, kind: qaFailed ? 'QA failed' : status, url, updated: fields.updated, body: `Current Jira status: ${status}${qaFailed ? " · qa-failed label" : ""}` });
+    } else if (fields.updated && fields.status && (fields.status.statusCategory?.key ?? (/^(?:done|closed|resolved|completed)$/i.test(status) ? 'done' : 'unknown')) !== 'done') {
+      items.push({ ...common, id: `jira:${site}:${key}:status`, kind: 'Ticket status', url, updated: fields.updated });
     }
     for (const comment of fields.comment?.comments ?? []) {
       const updated = comment.updated ?? comment.created;
